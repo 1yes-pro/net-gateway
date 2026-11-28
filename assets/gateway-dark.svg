@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="640" viewBox="0 0 1200 640" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="1200" height="640" rx="24" fill="#111516"/>
+<text x="110" y="52" text-anchor="middle" font-size="14" font-weight="600" letter-spacing="2" fill="#aebbc2">ОРГАНИЗАЦИЯ</text>
+<text x="600" y="52" text-anchor="middle" font-size="14" font-weight="600" letter-spacing="2" fill="#aebbc2">СЕТЕВОЙ ШЛЮЗ</text>
+<text x="1060" y="52" text-anchor="middle" font-size="14" font-weight="600" letter-spacing="2" fill="#aebbc2">НАРУЖУ</text>
+<rect x="30" y="90" width="160" height="60" rx="12" fill="#1c2123" stroke="#353e43"/>
+<text x="110.0" y="117.0" text-anchor="middle" font-size="15" font-weight="600" fill="#e4eaed">Агент разбора</text>
+<text x="110.0" y="136.0" text-anchor="middle" font-size="12.5" fill="#aebbc2">по событиям</text>
+<rect x="30" y="185" width="160" height="60" rx="12" fill="#1c2123" stroke="#353e43"/>
+<text x="110.0" y="212.0" text-anchor="middle" font-size="15" font-weight="600" fill="#e4eaed">Агент сотрудника</text>
+<text x="110.0" y="231.0" text-anchor="middle" font-size="12.5" fill="#aebbc2">в приложении 1Yes</text>
+<rect x="30" y="280" width="160" height="60" rx="12" fill="#1c2123" stroke="#353e43"/>
+<text x="110.0" y="307.0" text-anchor="middle" font-size="15" font-weight="600" fill="#e4eaed">Приложение</text>
+<text x="110.0" y="326.0" text-anchor="middle" font-size="12.5" fill="#aebbc2">основное · веб</text>
+<rect x="30" y="375" width="160" height="60" rx="12" fill="#1c2123" stroke="#353e43"/>
+<text x="110.0" y="402.0" text-anchor="middle" font-size="15" font-weight="600" fill="#e4eaed">Коннектор</text>
+<text x="110.0" y="421.0" text-anchor="middle" font-size="12.5" fill="#aebbc2">вызов из агента</text>
+<text x="110" y="500" text-anchor="middle" font-size="13" fill="#aebbc2">HTTPS_PROXY с токеном блока,</text>
+<text x="110" y="518" text-anchor="middle" font-size="13" fill="#aebbc2">модель – через облако</text>
+<rect x="330" y="80" width="540" height="420" rx="28" fill="#1f2a14" stroke="#abee5e" stroke-width="3"/>
+<line x1="190" y1="120" x2="330" y2="140" stroke="#353e43" stroke-width="2" stroke-dasharray="4 5"/>
+<circle cx="330" cy="140" r="7" fill="#e4eaed" stroke="#111516" stroke-width="3"/>
+<line x1="190" y1="215" x2="330" y2="215" stroke="#353e43" stroke-width="2" stroke-dasharray="4 5"/>
+<circle cx="330" cy="215" r="7" fill="#e4eaed" stroke="#111516" stroke-width="3"/>
+<line x1="190" y1="310" x2="330" y2="310" stroke="#353e43" stroke-width="2" stroke-dasharray="4 5"/>
+<circle cx="330" cy="310" r="7" fill="#e4eaed" stroke="#111516" stroke-width="3"/>
+<line x1="190" y1="405" x2="330" y2="405" stroke="#353e43" stroke-width="2" stroke-dasharray="4 5"/>
+<circle cx="330" cy="405" r="7" fill="#e4eaed" stroke="#111516" stroke-width="3"/>
+<rect x="358" y="106" width="484" height="116" rx="16" fill="#111516" stroke="#353e43"/>
+<circle cx="390" cy="136" r="15" fill="none" stroke="#e4eaed" stroke-width="2"/>
+<text x="390" y="142" text-anchor="middle" font-size="15" font-weight="700" fill="#e4eaed">1</text>
+<text x="418" y="142" font-size="19" font-weight="700" fill="#e4eaed">Прокси выхода</text>
+<text x="418" y="166" font-size="14" fill="#aebbc2">только адреса из списка службы безопасности</text>
+<text x="418" y="186" font-size="14" fill="#aebbc2">имя в TLS = адрес · внутренние сети закрыты всегда</text>
+<text x="418" y="206" font-size="14" fill="#aebbc2">предел выгрузки в час на агента и адрес</text>
+<rect x="358" y="236" width="484" height="116" rx="16" fill="#111516" stroke="#353e43"/>
+<circle cx="390" cy="266" r="15" fill="none" stroke="#e4eaed" stroke-width="2"/>
+<text x="390" y="272" text-anchor="middle" font-size="15" font-weight="700" fill="#e4eaed">2</text>
+<text x="418" y="272" font-size="19" font-weight="700" fill="#e4eaed">LiteLLM + проверка содержимого</text>
+<text x="418" y="296" font-size="14" fill="#aebbc2">секреты – не уходят · карта – [card…1234]</text>
+<text x="418" y="316" font-size="14" fill="#aebbc2">СНИЛС, ИНН, паспорт, грифы – в журнал</text>
+<text x="418" y="336" font-size="14" fill="#aebbc2">без журнала текста · админка закрыта</text>
+<rect x="358" y="366" width="484" height="108" rx="16" fill="#111516" stroke="#353e43"/>
+<circle cx="390" cy="396" r="15" fill="none" stroke="#e4eaed" stroke-width="2"/>
+<text x="390" y="402" text-anchor="middle" font-size="15" font-weight="700" fill="#e4eaed">3</text>
+<text x="418" y="402" font-size="19" font-weight="700" fill="#e4eaed">Журнал решений</text>
+<text x="418" y="426" font-size="14" fill="#aebbc2">кто, куда, правило – без значений</text>
+<text x="418" y="446" font-size="14" fill="#aebbc2">stdout · HTTP · syslog → ваша SIEM</text>
+<rect x="450.0" y="484" width="300" height="32" rx="16" fill="#e4eaed"/>
+<text x="600.0" y="505" text-anchor="middle" font-size="14" font-weight="600" fill="#111516">monitor  →  enforce</text>
+<line x1="870" y1="140" x2="945" y2="140" stroke="#353e43" stroke-width="2" stroke-dasharray="4 5"/>
+<circle cx="945" cy="140" r="7" fill="#e4eaed" stroke="#111516" stroke-width="3"/>
+<rect x="945" y="108" width="228" height="64" rx="12" fill="#1f2a14" stroke="#abee5e"/>
+<text x="1059.0" y="137.0" text-anchor="middle" font-size="15" font-weight="600" fill="#e4eaed">Модели</text>
+<text x="1059.0" y="156.0" text-anchor="middle" font-size="12.5" fill="#aebbc2">llm.1yes.pro · провайдер компании</text>
+<line x1="870" y1="240" x2="945" y2="240" stroke="#353e43" stroke-width="2" stroke-dasharray="4 5"/>
+<circle cx="945" cy="240" r="7" fill="#e4eaed" stroke="#111516" stroke-width="3"/>
+<rect x="945" y="208" width="228" height="64" rx="12" fill="#1f2a14" stroke="#abee5e"/>
+<text x="1059.0" y="237.0" text-anchor="middle" font-size="15" font-weight="600" fill="#e4eaed">Разрешённые адреса</text>
+<text x="1059.0" y="256.0" text-anchor="middle" font-size="12.5" fill="#aebbc2">api.atlassian.com · *.bitrix24.ru</text>
+<line x1="870" y1="340" x2="945" y2="340" stroke="#ff6b6b" stroke-width="2" stroke-dasharray="4 5"/>
+<circle cx="907.5" cy="340" r="13" fill="#111516" stroke="#ff6b6b" stroke-width="2"/>
+<path d="M902.5 335 L912.5 345 M912.5 335 L902.5 345" stroke="#ff6b6b" stroke-width="2.4" stroke-linecap="round"/>
+<rect x="945" y="308" width="228" height="64" rx="12" fill="#2a1617" stroke="#ff6b6b"/>
+<text x="1059.0" y="337.0" text-anchor="middle" font-size="15" font-weight="600" fill="#e4eaed">Остальной интернет</text>
+<text x="1059.0" y="356.0" text-anchor="middle" font-size="12.5" fill="#aebbc2">403 · would_deny в журнале</text>
+<line x1="870" y1="440" x2="945" y2="440" stroke="#ff6b6b" stroke-width="2" stroke-dasharray="4 5"/>
+<circle cx="907.5" cy="440" r="13" fill="#111516" stroke="#ff6b6b" stroke-width="2"/>
+<path d="M902.5 435 L912.5 445 M912.5 435 L902.5 445" stroke="#ff6b6b" stroke-width="2.4" stroke-linecap="round"/>
+<rect x="945" y="408" width="228" height="64" rx="12" fill="#2a1617" stroke="#ff6b6b"/>
+<text x="1059.0" y="437.0" text-anchor="middle" font-size="15" font-weight="600" fill="#e4eaed">Внутренние сети</text>
+<text x="1059.0" y="456.0" text-anchor="middle" font-size="12.5" fill="#aebbc2">10/8 · 169.254.169.254 – никогда</text>
+<line x1="600.0" y1="516" x2="600.0" y2="560" stroke="#353e43" stroke-width="2" stroke-dasharray="4 5"/>
+<rect x="500.0" y="560" width="200" height="56" rx="12" fill="#1c2123" stroke="#353e43"/>
+<text x="600.0" y="585.0" text-anchor="middle" font-size="15" font-weight="600" fill="#e4eaed">SIEM компании</text>
+<text x="600.0" y="604.0" text-anchor="middle" font-size="12.5" fill="#aebbc2">журнал безопасности</text>
+<text x="1065" y="560" text-anchor="middle" font-size="13" fill="#aebbc2">в режиме enforce сетевое правило</text>
+<text x="1065" y="578" text-anchor="middle" font-size="13" fill="#aebbc2">закрывает прямой выход –</text>
+<text x="1065" y="596" text-anchor="middle" font-size="13" fill="#aebbc2">обойти шлюз нельзя</text>
+</svg>
