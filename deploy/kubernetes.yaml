@@ -1,0 +1,84 @@
+# Сетевой шлюз в своём кластере. Перед применением:
+#   kubectl create namespace netgw
+#   kubectl -n netgw create secret generic netgw-config --from-file=gateway.yaml
+#   kubectl -n netgw create secret generic netgw-env \
+#     --from-literal=NETGW_CLIENT_SECRET=$(openssl rand -hex 24) --from-literal=NETGW_API_TOKEN=$(openssl rand -hex 24) \
+#     --from-literal=NETGW_SALT=$(openssl rand -hex 24) --from-literal=LITELLM_MASTER_KEY=sk-$(openssl rand -hex 24)
+# Токен клиента (агента, приложения): kubectl -n netgw exec deploy/netgw -c egress -- python -m netgw token <имя>
+# Образ – собранный scripts/build-image.sh в вашем реестре, по отпечатку.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: netgw, namespace: netgw, labels: { app: netgw } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: netgw } }
+  template:
+    metadata: { labels: { app: netgw } }
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext: { runAsUser: 65532, runAsGroup: 65532, runAsNonRoot: true, fsGroup: 65532,
+                         seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: egress            # прокси выхода :3128, служебный HTTP :8081, вход к LiteLLM :8080
+          image: registry.example.ru/sec/net-gateway@sha256:REPLACE
+          args: [python, -m, netgw, egress]
+          envFrom: [{ secretRef: { name: netgw-env } }]
+          env: [{ name: HOME, value: /tmp }]
+          ports: [{ containerPort: 3128 }, { containerPort: 8080 }, { containerPort: 8081 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 8081 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8081 }, periodSeconds: 20 }
+          resources: { requests: { cpu: 50m, memory: 96Mi }, limits: { cpu: "1", memory: 256Mi } }
+          securityContext: { readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: cfg, mountPath: /etc/netgw, readOnly: true }, { name: tmp, mountPath: /tmp }]
+        - name: llm               # LiteLLM на 127.0.0.1:4000 с DLP шлюза; к провайдерам – через прокси пода
+          image: registry.example.ru/sec/net-gateway@sha256:REPLACE
+          args: [python, -m, netgw, llm]
+          envFrom: [{ secretRef: { name: netgw-env } }]
+          env: [{ name: HOME, value: /tmp }]
+          readinessProbe: { httpGet: { path: /health/readiness, port: 8080 }, periodSeconds: 10 }
+          resources: { requests: { cpu: 100m, memory: 512Mi }, limits: { cpu: "1", memory: 1Gi } }
+          securityContext: { readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: cfg, mountPath: /etc/netgw, readOnly: true }, { name: tmp, mountPath: /tmp }]
+      volumes:
+        - { name: cfg, secret: { secretName: netgw-config } }
+        - { name: tmp, emptyDir: { sizeLimit: 512Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: netgw, namespace: netgw }
+spec:
+  selector: { app: netgw }
+  ports: [{ name: proxy, port: 3128 }, { name: llm, port: 8080 }, { name: api, port: 8081 }]
+---
+# Пространство агентов (agents): прямого выхода нет – только DNS и шлюз. Без этого правила шлюз можно обойти.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: egress-via-netgw, namespace: agents }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } },
+             podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: netgw } },
+             podSelector: { matchLabels: { app: netgw } } }]
+      ports: [{ port: 3128 }, { port: 8080 }]
+---
+# Сам шлюз выходит в интернет, но не во внутренние сети
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: netgw, namespace: netgw }
+spec:
+  podSelector: { matchLabels: { app: netgw } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: agents } } }]
+      ports: [{ port: 3128 }, { port: 8080 }]
+  egress:
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } },
+             podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16,
+                                                     100.64.0.0/10, 127.0.0.0/8] } }]

@@ -1,0 +1,21 @@
+# Проба на одной машине: docker compose up. Агенту – HTTPS_PROXY=http://<имя>:<токен>@localhost:3128,
+# модель – http://localhost:8080 (Authorization: Bearer $LITELLM_MASTER_KEY). Секреты – в .env рядом (см. SECURITY.md).
+services:
+  egress:
+    build: .
+    command: [python, -m, netgw, egress]
+    env_file: .env
+    environment: { HOME: /tmp }
+    volumes: [./gateway.yaml:/etc/netgw/gateway.yaml:ro]
+    ports: ["127.0.0.1:3128:3128", "127.0.0.1:8080:8080", "127.0.0.1:8081:8081"]
+    read_only: true
+    tmpfs: [/tmp]
+  llm:
+    build: .
+    command: [python, -m, netgw, llm]
+    env_file: .env
+    environment: { HOME: /tmp }
+    network_mode: service:egress   # общий сетевой контур: LiteLLM на 127.0.0.1:4000, наружу – через прокси
+    volumes: [./gateway.yaml:/etc/netgw/gateway.yaml:ro]
+    read_only: true
+    tmpfs: [/tmp]

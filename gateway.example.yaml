@@ -1,0 +1,64 @@
+# Сетевой шлюз – конфигурация (NETGW_CONFIG, по умолчанию /etc/netgw/gateway.yaml). Секретов здесь нет: только имена
+# переменных окружения. Изменения шлюз подхватывает сам за ~10 секунд, без перезапуска.
+v: 1
+org: acme
+
+# monitor – ничего не запрещать, только записывать (would_deny, would_mask); enforce – запрещать.
+# Начинайте с monitor: неделя журнала покажет, куда на самом деле ходят агенты, – потом список и enforce.
+mode: monitor
+
+egress:
+  # куда можно: хост, *.домен (только поддомены), хост:порт; порты без указания – из ports
+  allow:
+    - api.atlassian.com
+    - "*.bitrix24.ru"
+    - ydb.serverless.yandexcloud.net:2135
+  deny: []                     # запрет сильнее разрешения
+  ports: [443]
+  allow_plain_http: false      # открытый HTTP: если разрешить – тело и адрес проверяются DLP
+  allow_non_tls: false         # туннель CONNECT только для TLS, имя в TLS (SNI) = адрес CONNECT
+  internal_allow: []           # внутренние сети закрыты всегда; исключение – CIDR здесь (например, 1С в своей сети)
+  clients:
+    auth: token                # у каждого клиента свой токен (HMAC от NETGW_CLIENT_SECRET): python -m netgw token <имя>
+    blocks:                    # сверх общего списка – для отдельного агента или приложения
+      triage:
+        allow: [api.telegram.org]
+  limits:
+    upload_mb_per_hour: 100    # выгрузка одним клиентом на один хост за час; больше – туннель закрывается (enforce)
+    connections_per_client: 64
+    idle_timeout_s: 300
+    max_body_mb: 10
+
+dlp:
+  # mode: enforce              # по умолчанию – как mode выше
+  actions:                     # правило или категория → off | alert | mask | block
+    secret: block              # ключи и токены сервисов, закрытые ключи, JWT
+    card: mask                 # номер карты (Луна) → [card…1234]
+    snils: alert
+    inn_person: alert
+    passport_ru: alert
+    marker: alert              # «Коммерческая тайна», «ДСП», «Confidential»
+    email: off
+    phone_ru: off
+  rules:                       # свои правила
+    - id: contract
+      title: номер договора
+      pattern: "ДГ-[0-9]{6}"
+      action: alert
+  allow:                       # не считать находкой (тестовые данные)
+    - "4111 ?1111 ?1111 ?1111"
+
+llm:
+  upstreams:
+    # key: client – ключ провайдера приходит с запросом от облака (место служебной учётки в 1Yes);
+    # key: env:ИМЯ – ключ компании из окружения шлюза
+    - name: oneyes
+      api_base: https://llm.1yes.pro
+      provider: anthropic
+      models: ["*"]
+      key: client
+  max_request_mb: 32
+
+audit:
+  webhook: https://siem.acme.ru/ingest/netgw   # NDJSON пачками; токен – NETGW_AUDIT_TOKEN
+  syslog: tcp://siem.acme.ru:6514              # RFC 5424 (tcp:// или udp://)
