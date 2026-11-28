@@ -48,6 +48,31 @@ dlp:
   allow:                       # не считать находкой (тестовые данные)
     - "4111 ?1111 ?1111 ?1111"
 
+# классы данных по возрастанию строгости (по умолчанию – эти четыре)
+classes:
+  - {id: public, title: Обычные}
+  - {id: commercial, title: Коммерческие}
+  - {id: personal, title: Персональные}
+  - {id: salary, title: Зарплата}
+
+# какие модели видят данные какого класса. Класс запроса – самый строгий из: метки сессии (облако: класс систем,
+# у которых агент брал данные в этом запуске), заявленного агентом и находок фильтра/словаря
+routing:
+  # mode: enforce             # по умолчанию – как mode выше; monitor – пишет would_reroute / would_deny
+  default_class: public
+  routes:                     # класс → провайдеры по порядку; нет класса в routes – любой провайдер
+    public: [oneyes, contour]
+    commercial: [oneyes, contour]
+    personal: [contour]       # только модель в контуре компании; нет её – отказ с причиной
+    salary: [contour]
+  raise:                      # находки фильтра повышают класс
+    pii: personal
+    finance: personal
+    marker: commercial
+  dictionary:                 # слова компании
+    salary: [оклад, премия, начислено, ФОТ]
+    commercial: [маржа, себестоимость]
+
 llm:
   upstreams:
     # key: client – ключ провайдера приходит с запросом от облака (место служебной учётки в 1Yes);
@@ -57,6 +82,13 @@ llm:
       provider: anthropic
       models: ["*"]
       key: client
+      location: cloud           # cloud | contour | device
+    - name: contour             # модель на серверах компании (vLLM, Ollama и т. п. с API OpenAI)
+      api_base: https://llm.acme.local/v1
+      provider: openai
+      model: qwen3-72b          # все запросы этому провайдеру – к этой модели
+      key: env:CONTOUR_KEY
+      location: contour
   max_request_mb: 32
 
 audit:

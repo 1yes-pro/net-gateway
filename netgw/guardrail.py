@@ -23,6 +23,7 @@ from collections import OrderedDict
 from typing import Any
 
 from .audit import Audit
+from .classes import Classifier
 from .config import load, salt
 from .dlp import RANK, Finding, Scanner, Verdict
 
@@ -42,6 +43,7 @@ except ImportError:   # pragma: no cover - проверки подменяют
 STRIP = ("api_base", "base_url", "api_version", "aws_access_key_id", "aws_secret_access_key", "vertex_credentials",
          "azure_ad_token", "client_secret", "tenant_id", "organization", "extra_headers", "model_list")
 UPSTREAM_HEADER = "x-netgw-upstream-key"
+CLASS_HEADER, SOURCES_HEADER, DECLARED_HEADER = "x-netgw-data-class", "x-netgw-data-sources", "x-netgw-declared-class"
 CLIENT_HEADERS = ("x-oaf-agent", "x-netgw-client")
 
 
@@ -52,6 +54,7 @@ class NetGwGuardrail(CustomGuardrail):
         self.scanner = Scanner(cfg["dlp"], salt())
         self.audit = Audit(cfg.get("audit"), cfg.get("org", ""))
         self.client_keys = any(u["key"] == "client" for u in cfg["llm"]["upstreams"])
+        self.classifier = Classifier(cfg)
         self.cache: OrderedDict[str, list[Finding]] = OrderedDict()
         self.seen: dict[tuple[str, str], float] = {}
         kwargs.setdefault("guardrail_name", "netgw-dlp")
@@ -145,6 +148,7 @@ class NetGwGuardrail(CustomGuardrail):
             return
         self.cfg, self.scanner = cfg, Scanner(cfg["dlp"], salt())
         self.client_keys = any(u["key"] == "client" for u in cfg["llm"]["upstreams"])
+        self.classifier = Classifier(cfg)
         self.cache.clear()
 
     async def async_pre_call_hook(self, user_api_key_dict: Any, cache: Any, data: dict[str, Any],
@@ -155,32 +159,99 @@ class NetGwGuardrail(CustomGuardrail):
         headers = {str(k).lower(): v for k, v in ((data.get("proxy_server_request") or {}).get("headers") or {}).items()}
         upstream = headers.get(UPSTREAM_HEADER)
         data.pop("api_key", None)
-        if upstream and self.client_keys:
-            data["api_key"] = upstream
-        for hk in (UPSTREAM_HEADER, "authorization", "x-api-key"):
+        for hk in (UPSTREAM_HEADER, "authorization", "x-api-key"):   # в журналы LiteLLM ключи не попадают
             if (data.get("proxy_server_request") or {}).get("headers"):
                 for real in [x for x in data["proxy_server_request"]["headers"] if str(x).lower() == hk]:
                     data["proxy_server_request"]["headers"][real] = "[netgw]"
         client = self.client(data, user_api_key_dict)
         v, changes = self.check(data)
         model = str(data.get("model") or "")[:80]
-        if not v.findings:
-            return data
-        act = v.action
-        if act == "block":
-            decision = "deny" if v.enforced else "would_deny"
-        elif act == "mask":
-            decision = "mask" if v.enforced else "would_mask"
-        else:
-            decision = "alert"
-        if self.fresh(client, v) or decision == "deny":
-            self.audit.emit("llm", client=client, dest=model, decision=decision, rule="dlp", call=str(call_type),
-                            dlp=v.summary())
-        if v.enforced and act == "block":
-            raise HTTPException(status_code=400, detail={"error": {
-                "type": "netgw_blocked", "message": f"Сетевой шлюз компании не пропустил запрос к модели: в нём "
-                                                    f"{v.reason()}. Уберите это из переписки или обратитесь в службу "
-                                                    "безопасности."}})
-        if v.enforced and act == "mask":
-            data.update(changes)
+        if v.findings:
+            act = v.action
+            if act == "block":
+                decision = "deny" if v.enforced else "would_deny"
+            elif act == "mask":
+                decision = "mask" if v.enforced else "would_mask"
+            else:
+                decision = "alert"
+            if self.fresh(client, v) or decision == "deny":
+                self.audit.emit("llm", client=client, dest=model, decision=decision, rule="dlp", call=str(call_type),
+                                dlp=v.summary())
+            if v.enforced and act == "block":
+                raise HTTPException(status_code=400, detail={"error": {
+                    "type": "netgw_blocked", "message": f"Сетевой шлюз компании не пропустил запрос к модели: в нём "
+                                                        f"{v.reason()}. Уберите это из переписки или обратитесь в "
+                                                        "службу безопасности."}})
+            if v.enforced and act == "mask":
+                data.update(changes)
+        self.apply_route(data, headers, client, v, model, upstream)
         return data
+
+    # класс данных и маршрут ---------------------------------------------------------------------------------------
+
+    def texts(self, data: dict[str, Any]) -> list[str]:
+        out: list[str] = []
+
+        def walk(x: Any) -> None:
+            if isinstance(x, str):
+                out.append(x)
+            elif isinstance(x, list):
+                for i in x:
+                    walk(i)
+            elif isinstance(x, dict):
+                for k, i in x.items():
+                    if k not in ("type", "id", "tool_use_id", "cache_control", "signature"):
+                        walk(i)
+        for f in ("system", "messages", "input", "prompt"):
+            walk(data.get(f))
+        return out
+
+    def apply_route(self, data: dict[str, Any], headers: dict[str, Any], client: str, v: Verdict, model: str,
+                    upstream_key: str | None) -> None:
+        cl = self.classifier
+        if not cl.active:
+            if upstream_key and self.client_keys:
+                data["api_key"] = upstream_key
+            return
+        d = cl.decide(headers.get(CLASS_HEADER), headers.get(DECLARED_HEADER), v.findings,
+                      self.texts(data) if cl.words else [])
+        r = cl.route(d.cls, model)
+        enforce = cl.mode == "enforce"
+        sources = str(headers.get(SOURCES_HEADER) or "")[:300] or None
+        info = {"class": d.cls, "class_from": d.source, "session_class": d.session, "sources": sources}
+        if d.signal and self._fresh_key((client.split("#")[0], sources or "", d.found or "")):
+            self.audit.emit("class_signal", client=client, decision="alert", rule="label-too-low",
+                            found_class=d.found, reasons=d.reasons, **info)
+        if r.upstream is None:
+            self.audit.emit("llm", client=client, dest=model, decision="deny" if enforce else "would_deny",
+                            rule="class-route", **info)
+            if enforce:
+                raise HTTPException(status_code=403, detail={"error": {
+                    "type": "netgw_data_class", "message": f"Сетевой шлюз компании: {cl.explain(d.cls)} – такой модели "
+                                                           "нет, запрос не отправлен. Обратитесь в службу безопасности."}})
+            target = None
+        elif r.rerouted:
+            self.audit.emit("llm", client=client, dest=model, decision="reroute" if enforce else "would_reroute",
+                            rule="class-route", upstream=r.upstream, location=r.location, **info)
+            target = r if enforce else None
+        else:
+            target = r
+            if d.source != "default" and self._fresh_key((client, d.cls, r.upstream or "")):
+                self.audit.emit("llm", client=client, dest=model, decision="allow", rule="class-route",
+                                upstream=r.upstream, location=r.location, **info)
+        if target:
+            data["model"] = target.model
+            up = target.upstream
+        else:   # запрос идёт, куда шёл
+            head = model.split("/", 1)[0]
+            up = head if head in cl.ups else cl.primary
+        if upstream_key and cl.ups.get(up, {}).get("key") == "client":
+            data["api_key"] = upstream_key
+
+    def _fresh_key(self, key: tuple[str, ...]) -> bool:
+        now = time.time()
+        k = ("route",) + key
+        if now - self.seen.get(k, 0) > 3600:   # type: ignore[arg-type]
+            self.seen[k] = now                  # type: ignore[index]
+            return True
+        return False

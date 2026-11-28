@@ -38,7 +38,7 @@
 <text x="390" y="272" text-anchor="middle" font-size="15" font-weight="700" fill="#e4eaed">2</text>
 <text x="418" y="272" font-size="19" font-weight="700" fill="#e4eaed">LiteLLM + проверка содержимого</text>
 <text x="418" y="296" font-size="14" fill="#aebbc2">секреты – не уходят · карта – [card…1234]</text>
-<text x="418" y="316" font-size="14" fill="#aebbc2">СНИЛС, ИНН, паспорт, грифы – в журнал</text>
+<text x="418" y="316" font-size="14" fill="#aebbc2">класс данных → модель: персональные – в контур</text>
 <text x="418" y="336" font-size="14" fill="#aebbc2">без журнала текста · админка закрыта</text>
 <rect x="358" y="366" width="484" height="108" rx="16" fill="#111516" stroke="#353e43"/>
 <circle cx="390" cy="396" r="15" fill="none" stroke="#e4eaed" stroke-width="2"/>
@@ -52,7 +52,7 @@
 <circle cx="945" cy="140" r="7" fill="#e4eaed" stroke="#111516" stroke-width="3"/>
 <rect x="945" y="108" width="228" height="64" rx="12" fill="#1f2a14" stroke="#abee5e"/>
 <text x="1059.0" y="137.0" text-anchor="middle" font-size="15" font-weight="600" fill="#e4eaed">Модели</text>
-<text x="1059.0" y="156.0" text-anchor="middle" font-size="12.5" fill="#aebbc2">llm.1yes.pro · провайдер компании</text>
+<text x="1059.0" y="156.0" text-anchor="middle" font-size="12.5" fill="#aebbc2">облако · контур компании</text>
 <line x1="870" y1="240" x2="945" y2="240" stroke="#353e43" stroke-width="2" stroke-dasharray="4 5"/>
 <circle cx="945" cy="240" r="7" fill="#e4eaed" stroke="#111516" stroke-width="3"/>
 <rect x="945" y="208" width="228" height="64" rx="12" fill="#1f2a14" stroke="#abee5e"/>

@@ -36,8 +36,12 @@ class Api:
             "dlp": {"mode": d["mode"], "rules": [{"id": r.id, "title": r.title, "category": r.category, "action": a}
                                                  for r, a in self.scanner.rules]},
             "llm": {"upstreams": [{"name": u["name"], "api_base": u["api_base"], "models": u["models"],
+                                   "location": u["location"], "model": u.get("model"),
                                    "key": "client" if u["key"] == "client" else "company"}
-                                  for u in self.cfg["llm"]["upstreams"]]}}
+                                  for u in self.cfg["llm"]["upstreams"]]},
+            "classes": self.cfg["classes"],
+            "routing": {k: v for k, v in self.cfg["routing"].items() if k != "dictionary"} |
+            {"dictionary": {c: len(w) for c, w in self.cfg["routing"]["dictionary"].items()}}}
 
     def scan(self, body: dict[str, Any]) -> dict[str, Any]:
         if "json" in body:

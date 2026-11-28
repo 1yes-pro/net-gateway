@@ -27,15 +27,16 @@ SAFE_ENV = {
 
 def render(cfg: dict[str, Any]) -> dict[str, Any]:
     models = []
-    for u in cfg["llm"]["upstreams"]:
+    for i, u in enumerate(cfg["llm"]["upstreams"]):
         key = "os.environ/NETGW_UPSTREAM_PLACEHOLDER" if u["key"] == "client" else f"os.environ/{u['key'][4:]}"
-        for name in u["models"]:
-            target = f"{u['provider']}/{name}"
+        names = [(f"{u['name']}/*", "*")] + [(n, n) for n in u["models"] if n != "*" or i == 0]
+        for name, target_name in names:   # <провайдер>/<модель> – для маршрута по классам; у первого – и без префикса
+            target = f"{u['provider']}/{u['model']}" if u.get("model") else f"{u['provider']}/{target_name}"
             params: dict[str, Any] = {"model": target, "api_base": u["api_base"], "api_key": key}
             if u["key"] == "client":
                 params["configurable_clientside_auth_params"] = ["api_key"]
             models.append({"model_name": name, "litellm_params": params,
-                           "model_info": {"netgw_upstream": u["name"]}})
+                           "model_info": {"netgw_upstream": u["name"], "netgw_location": u["location"]}})
     return {
         "model_list": models,
         "litellm_settings": {"turn_off_message_logging": True, "redact_user_api_key_info": True, "json_logs": True,

@@ -100,6 +100,7 @@ def check(c: dict[str, Any]) -> dict[str, Any]:
     from .dlp import Scanner
     Scanner(d)   # проверить правила сразу, а не на первом запросе
 
+    c["classes"] = check_classes(c.get("classes"))
     llm = dict(c.get("llm") or {})
     ups = []
     for u in llm.get("upstreams") or [{"name": "oneyes", "api_base": "https://llm.1yes.pro", "provider": "anthropic",
@@ -111,6 +112,12 @@ def check(c: dict[str, Any]) -> dict[str, Any]:
             raise ConfigError(f"llm.upstreams.{u['name']}.api_base – адрес https")
         u.setdefault("provider", "anthropic")
         u.setdefault("models", ["*"])
+        u.setdefault("location", "cloud")
+        if u["location"] not in LOCATIONS:
+            raise ConfigError(f"llm.upstreams.{u['name']}.location – cloud (облако провайдера), contour (сервер "
+                              "компании) или device (компьютер сотрудника)")
+        if u.get("model") is not None and not str(u["model"]).strip():
+            raise ConfigError(f"llm.upstreams.{u['name']}.model – имя модели у провайдера (или не задавать)")
         key = u.setdefault("key", "client")
         if key != "client" and not str(key).startswith("env:"):
             raise ConfigError(f"llm.upstreams.{u['name']}.key – client (ключ приходит с запросом от облака) или "
@@ -119,8 +126,76 @@ def check(c: dict[str, Any]) -> dict[str, Any]:
     llm["upstreams"] = ups
     llm.setdefault("max_request_mb", 32)
     c["llm"] = llm
+    c["routing"] = check_routing(c.get("routing"), c["classes"], [u["name"] for u in ups], mode)
     c.setdefault("audit", {})
     return c
+
+
+LOCATIONS = ("cloud", "contour", "device")
+DEFAULT_CLASSES = [{"id": "public", "title": "Обычные"}, {"id": "commercial", "title": "Коммерческие"},
+                   {"id": "personal", "title": "Персональные"}, {"id": "salary", "title": "Зарплата"}]
+
+
+def check_classes(raw: Any) -> list[dict[str, str]]:
+    """Классы данных по возрастанию строгости (agentic-enterprise, глава 10). Нет – четыре по умолчанию."""
+    if not raw:
+        return [dict(x) for x in DEFAULT_CLASSES]
+    if not isinstance(raw, list) or len(raw) > 12:
+        raise ConfigError("classes – список классов по возрастанию строгости (до 12): {id, title}")
+    out, seen = [], set()
+    for x in raw:
+        x = {"id": x} if isinstance(x, str) else dict(x)
+        cid = str(x.get("id", ""))
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,30}", cid) or cid in seen:
+            raise ConfigError(f"classes: {cid or '(пусто)'} – id латиницей, без повторов")
+        seen.add(cid)
+        out.append({"id": cid, "title": str(x.get("title") or cid)[:60]})
+    return out
+
+
+def check_routing(raw: Any, classes: list[dict[str, str]], upstreams: list[str], mode: str) -> dict[str, Any]:
+    """Маршрут по классу: какие провайдеры моделей видят данные какого класса.
+
+        mode: monitor | enforce          по умолчанию – общий mode
+        default_class: public            класс запроса, если ни сессия, ни агент, ни фильтр не сказали другого
+        routes: {класс: [провайдер, …]}  по порядку предпочтения; класса нет в routes – любой провайдер
+        raise: {правило|категория: класс} находки фильтра повышают класс запроса
+        dictionary: {класс: [слово, …]}   словарь компании: слово в запросе повышает класс
+    """
+    r = dict(raw or {})
+    ids = [x["id"] for x in classes]
+    r.setdefault("mode", mode)
+    if r["mode"] not in MODES:
+        raise ConfigError("routing.mode – monitor или enforce")
+    r.setdefault("default_class", ids[0])
+    if r["default_class"] not in ids:
+        raise ConfigError(f"routing.default_class – один из классов: {', '.join(ids)}")
+    routes = {}
+    for cls, ups in (r.get("routes") or {}).items():
+        if cls not in ids:
+            raise ConfigError(f"routing.routes: класса {cls} нет в classes")
+        ups = [ups] if isinstance(ups, str) else list(ups or [])
+        bad = [u for u in ups if u not in upstreams]
+        if bad:
+            raise ConfigError(f"routing.routes.{cls}: нет провайдера {', '.join(bad)} в llm.upstreams")
+        routes[cls] = ups
+    r["routes"] = routes
+    rz = {}
+    for k, cls in (r.get("raise") or {}).items():
+        if cls not in ids:
+            raise ConfigError(f"routing.raise.{k}: класса {cls} нет в classes")
+        rz[str(k)] = cls
+    r["raise"] = rz
+    dic = {}
+    for cls, words in (r.get("dictionary") or {}).items():
+        if cls not in ids:
+            raise ConfigError(f"routing.dictionary: класса {cls} нет в classes")
+        words = [str(w).strip() for w in (words or []) if str(w).strip()]
+        if len(words) > 500:
+            raise ConfigError(f"routing.dictionary.{cls}: до 500 слов")
+        dic[cls] = words
+    r["dictionary"] = dic
+    return r
 
 
 def upstream_hosts(c: dict[str, Any]) -> list[str]:

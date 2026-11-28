@@ -206,7 +206,8 @@ class Scanner:
         self.mode = p.get("mode", "enforce")
         self.salt = salt or b"netgw"
         self.max = int(p.get("max_scan_bytes", 2_000_000))
-        acts = {str(k): str(v) for k, v in (p.get("actions") or {}).items()}
+        # YAML 1.1 читает «off» как false – это и значит «выключено»
+        acts = {str(k): ("off" if v is False else str(v)) for k, v in (p.get("actions") or {}).items()}
         for v in acts.values():
             if v not in ACTIONS:
                 raise ValueError(f"dlp.actions: {v} – одно из {', '.join(ACTIONS)}")
