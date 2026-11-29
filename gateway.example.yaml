@@ -73,6 +73,11 @@ routing:
     salary: [оклад, премия, начислено, ФОТ]
     commercial: [маржа, себестоимость]
 
+# правила Cedar для запросов к моделям (необязательно; Agentic Enterprise spec/policy, действие infer)
+# cedar:
+#   mode: monitor             # monitor – would_deny / would_reroute; enforce – переадресация и отказ
+#   file: policy.cedar        # путь рядом с этой конфигурацией или policies: "<текст правил>"
+
 llm:
   upstreams:
     # key: client – ключ провайдера приходит с запросом от облака (место служебной учётки в 1Yes);

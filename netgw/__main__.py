@@ -7,6 +7,7 @@
   check    проверить gateway.yaml
   scan     проверить текст из stdin: что найдёт DLP и что сделает
   token    токен клиента прокси: python -m netgw token <клиент> (нужен NETGW_CLIENT_SECRET)
+  cedar-schema   схема и базовые правила Cedar шлюза (для правил компании в секции cedar)
 
 Конфигурация – NETGW_CONFIG (по умолчанию /etc/netgw/gateway.yaml).
 """
@@ -32,6 +33,10 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "version":
         print(__version__)
+        return 0
+    if cmd == "cedar-schema":
+        from .cedar import BASE, SCHEMA
+        print(SCHEMA + "\n// ---- базовые правила шлюза ----\n" + BASE)
         return 0
     if cmd == "token":
         if len(argv) < 2 or not client_secret():

@@ -45,6 +45,7 @@ STRIP = ("api_base", "base_url", "api_version", "aws_access_key_id", "aws_secret
 UPSTREAM_HEADER = "x-netgw-upstream-key"
 CLASS_HEADER, SOURCES_HEADER, DECLARED_HEADER = "x-netgw-data-class", "x-netgw-data-sources", "x-netgw-declared-class"
 CLIENT_HEADERS = ("x-oaf-agent", "x-netgw-client")
+UNTRUSTED_HEADER, STATUS_HEADER = "x-netgw-untrusted", "x-netgw-agent-status"
 
 
 class NetGwGuardrail(CustomGuardrail):
@@ -55,10 +56,19 @@ class NetGwGuardrail(CustomGuardrail):
         self.audit = Audit(cfg.get("audit"), cfg.get("org", ""))
         self.client_keys = any(u["key"] == "client" for u in cfg["llm"]["upstreams"])
         self.classifier = Classifier(cfg)
+        self.policy = self.make_policy(cfg)
         self.cache: OrderedDict[str, list[Finding]] = OrderedDict()
         self.seen: dict[tuple[str, str], float] = {}
         kwargs.setdefault("guardrail_name", "netgw-dlp")
         super().__init__(**kwargs)
+
+    @staticmethod
+    def make_policy(cfg: dict[str, Any]) -> Any:
+        """Правила Cedar для запросов к моделям – если в конфигурации есть секция cedar."""
+        if not cfg.get("cedar"):
+            return None
+        from .cedar import Policy
+        return Policy(cfg["cedar"])
 
     # проверка ---------------------------------------------------------------------------------------------------------
 
@@ -149,6 +159,7 @@ class NetGwGuardrail(CustomGuardrail):
         self.cfg, self.scanner = cfg, Scanner(cfg["dlp"], salt())
         self.client_keys = any(u["key"] == "client" for u in cfg["llm"]["upstreams"])
         self.classifier = Classifier(cfg)
+        self.policy = self.make_policy(cfg)
         self.cache.clear()
 
     async def async_pre_call_hook(self, user_api_key_dict: Any, cache: Any, data: dict[str, Any],
@@ -209,7 +220,7 @@ class NetGwGuardrail(CustomGuardrail):
     def apply_route(self, data: dict[str, Any], headers: dict[str, Any], client: str, v: Verdict, model: str,
                     upstream_key: str | None) -> None:
         cl = self.classifier
-        if not cl.active:
+        if not cl.active and self.policy is None:
             if upstream_key and self.client_keys:
                 data["api_key"] = upstream_key
             return
@@ -245,8 +256,46 @@ class NetGwGuardrail(CustomGuardrail):
         else:   # запрос идёт, куда шёл
             head = model.split("/", 1)[0]
             up = head if head in cl.ups else cl.primary
+        if self.policy is not None:
+            up = self.apply_cedar(data, headers, client, d.cls, model, up, r.allowed, info)
         if upstream_key and cl.ups.get(up, {}).get("key") == "client":
             data["api_key"] = upstream_key
+
+    def apply_cedar(self, data: dict[str, Any], headers: dict[str, Any], client: str, cls: str, model: str, up: str,
+                    allowed: list[str], info: dict[str, Any]) -> str:
+        """Правила Cedar к провайдеру, куда идёт запрос: запрет – другой разрешённый провайдер класса, нет такого –
+        отказ (enforce) или would_deny (monitor). Возвращает провайдера, к которому запрос уходит."""
+        cl, pol = self.classifier, self.policy
+        status = str(headers.get(STATUS_HEADER) or "active")[:20]
+        untrusted = str(headers.get(UNTRUSTED_HEADER, "1")).lower() not in ("0", "false", "no")
+        base_model = model.split("/", 1)[1] if model.split("/", 1)[0] in cl.ups else model
+
+        def ask(u: str) -> Any:
+            loc = cl.ups[u].get("location", "cloud")
+            return pol.decide(client, status, cls, u, loc, cl.ups[u].get("model") or base_model, untrusted)
+        got = ask(up)
+        if got.allow:
+            return up
+        enforce = pol.mode == "enforce"
+        alt = next((u for u in (allowed or list(cl.ups)) if u != up and ask(u).allow), None)
+        extra = {**info, "untrusted": untrusted, "agent_status": status}
+        if alt:
+            self.audit.emit("llm", client=client, dest=model, decision="reroute" if enforce else "would_reroute",
+                            rule="cedar", rules=got.rules, upstream=alt, location=cl.ups[alt].get("location"),
+                            **extra)
+            if enforce:
+                data["model"] = cl.model_for(alt, base_model)
+                return alt
+            return up
+        self.audit.emit("llm", client=client, dest=model, decision="deny" if enforce else "would_deny",
+                        rule="cedar", rules=got.rules, **extra)
+        if enforce:
+            why = ", ".join(got.rules) or "ни одно правило не разрешает"
+            raise HTTPException(status_code=403, detail={"error": {
+                "type": "netgw_cedar", "message": f"Сетевой шлюз компании: правила Cedar не разрешают отправить "
+                                                  f"данные класса «{cl.titles.get(cls, cls)}» ни одной модели ({why}). "
+                                                  "Обратитесь в службу безопасности."}})
+        return up
 
     def _fresh_key(self, key: tuple[str, ...]) -> bool:
         now = time.time()

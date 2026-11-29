@@ -29,7 +29,11 @@ def load(path: str | os.PathLike[str]) -> dict[str, Any]:
     except ValueError:
         import yaml   # есть в образе LiteLLM; для JSON-конфигурации не нужен
         raw = yaml.safe_load(text)
-    return check(raw or {})
+    raw = raw or {}
+    ced = raw.get("cedar") if isinstance(raw, dict) else None
+    if isinstance(ced, dict) and ced.get("file") and not Path(str(ced["file"])).is_absolute():
+        raw["cedar"] = {**ced, "file": str(Path(path).resolve().parent / str(ced["file"]))}
+    return check(raw)
 
 
 def host_pattern(x: Any, where: str) -> str:
@@ -127,6 +131,11 @@ def check(c: dict[str, Any]) -> dict[str, Any]:
     llm.setdefault("max_request_mb", 32)
     c["llm"] = llm
     c["routing"] = check_routing(c.get("routing"), c["classes"], [u["name"] for u in ups], mode)
+    from .cedar import CedarError, check_cedar   # движок Cedar – только если секция задана
+    try:
+        c["cedar"] = check_cedar(c.get("cedar"), c["routing"]["mode"])
+    except CedarError as e:
+        raise ConfigError(str(e)) from None
     c.setdefault("audit", {})
     return c
 
