@@ -99,3 +99,12 @@ llm:
 audit:
   webhook: https://siem.acme.ru/ingest/netgw   # NDJSON пачками; токен – NETGW_AUDIT_TOKEN
   syslog: tcp://siem.acme.ru:6514              # RFC 5424 (tcp:// или udp://)
+
+# туннели во внутренние сети заказчика – АРХИТЕКТУРА, шлюз пока не читает (docs/tunnels.md)
+# tunnels:
+#   office:
+#     kind: wireguard                      # wireguard | openvpn
+#     profile_env: NETGW_TUNNEL_OFFICE     # профиль – секрет шлюза, вводит ИТ заказчика
+#     allow: [1c.corp.local:443, sql.corp.local:1433]
+#     data_class: internal
+#     ports: {15433: "sql.corp.local:1433"}   # TCP через порт шлюза
