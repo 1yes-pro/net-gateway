@@ -429,9 +429,12 @@ class OpenVPNPlugin(TunnelPlugin):
             raise MfaRequiredError(self.name, state=self.mfa.state, challenge_id=pending_id)
         if self.state != TunnelState.CONNECTED:
             raise TunnelError(f"туннель {self.name} не подключён ({self.state.value})")
+        target_host = host
+        if self.dns and (self._socks_host is None or bool(self.options.get("resolve_locally", False))):
+            target_host = await self.resolve_host(host, timeout=min(timeout, 5.0))
         if self._socks_host and self._socks_port:
-            return await dial_socks5(self._socks_host, self._socks_port, host, port, timeout=timeout)
-        return await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
+            return await dial_socks5(self._socks_host, self._socks_port, target_host, port, timeout=timeout)
+        return await asyncio.wait_for(asyncio.open_connection(target_host, port), timeout)
 
     def status(self) -> dict[str, Any]:
         st = super().status()

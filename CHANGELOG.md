@@ -1,5 +1,27 @@
 # Журнал изменений
 
+## 1.4.0 – 2026-12-15
+
+Новые встроенные плагины туннелей (`fortinet`, `checkpoint`, `ssh`), out-of-band push MFA (`kind: push`),
+per-tunnel внутренний DNS (`dns: [...]`), цепочки туннелей (`via:`) и политики Cedar на все туннельные и SSH-соединения.
+- Встроенный плагин `fortinet` (`netgw/tunnel_plugins/fortinet.py`): Fortinet SSL VPN через
+  `openconnect --protocol=fortinet` с отказоустойчивым списком `gateways: [host:port, ...]`, `credentials_env`,
+  userspace `--script-tun` / `tun`-режимом, per-tunnel `dns: [...]` и интеграцией MFA (включая `push`).
+- Встроенный плагин `checkpoint` (`netgw/tunnel_plugins/checkpoint.py`): Check Point SSL VPN (SNX) с настраиваемым
+  бэкендом (`snx-rs` / `snx` / `custom`), `credentials_env`, per-tunnel `dns: ["10.10.10.10"]` и опциональным MFA.
+- Встроенный плагин `ssh` (`netgw/tunnel_plugins/ssh.py`): управляемый SSH-бастион/jump внутри `net-gateway` —
+  приложения и агенты не держат приватные ключи и не ходят на TCP/22. Поддерживает прямые jump-соединения и цепочки
+  `via: <туннель>` (например, SSH-бастион поверх Check Point VPN к внутренней БД `haproxy-internal:5001`),
+  `key_env` / `profile_env` / `credentials_env`, `ProxyCommand`, `-D` / `-L` и строгую проверку `known_hosts`.
+- Провайдер out-of-band push MFA (`PushMfaProvider`, `kind: push` в `netgw/tunnel_plugins/mfa.py`): для «Контур.Коннект»
+  и аналогов — при переподключении отправляет уведомление / «Решение» (`mode: "push_notify"`, `deciders`, `prompt`,
+  `token_env`) и возвращает управление, чтобы VPN-клиент дождался подтверждения на телефоне до `timeout_s` (по
+  умолчанию 180 с).
+- Per-tunnel DNS (`dns: [...]`) с чистым stdlib RFC 1035 резолвером и топологический запуск/остановка цепочек `via:`.
+- Политики Cedar на каждом туннельном и SSH-подключении (`CONNECT vpn:<туннель>/...`, HTTP через туннель и локальные
+  TCP-пробросы `ports:`): новое действие `Action::"tunnel"` и сущность `Tunnel` в схеме `netgw/cedar.py`, поддержка
+  `mode: monitor` (`would_deny` в журнале) и `mode: enforce` (отказ `403` / закрытие сокета + событие аудита).
+
 ## 1.3.0 – 2026-12-15
 
 Плагинные туннели во внутренние сети заказчика (VPN + MFA + Relay).

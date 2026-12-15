@@ -2,6 +2,9 @@
 # Сборка образа шлюза без Docker: проверенный по подписи образ LiteLLM + слой с netgw и пакетами из VENDOR (по sha256).
 #   scripts/build-image.sh <реестр/имя:тег>
 # Нужны crane и cosign. Базовый образ – по отпечатку из BASE_IMAGE (меняется только вместе с проверкой подписи).
+# Примечание по рантайм-бинарникам туннелей: базовый образ LiteLLM содержит Python 3.13 (relay и TOTP/push MFA работают
+# из коробки); для in-process запуска ssh / openconnect / snx-rs / wireproxy / openvpn либо соберите tunnel-sidecar с
+# нужными бинарниками (options.socks_addr), либо добавьте их в свой производный контейнер туннеля (см. docs/tunnels.md).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 DEST=${1:?реестр/имя:тег, например cr.example.ru/sec/net-gateway:1.0.0}

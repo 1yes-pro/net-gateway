@@ -10,18 +10,30 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import random
 import socket
 import struct
 import time
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from ..audit import Audit
 
 
 class TunnelError(RuntimeError):
     """Ошибка запуска, конфигурации или соединения через туннель."""
+
+
+class CedarDeniedError(TunnelError):
+    """Подключение через туннель запрещено политикой Cedar."""
+
+    def __init__(self, tunnel: str, dest: str, rules: list[str] | None = None, message: str = ""):
+        self.tunnel = tunnel
+        self.dest = dest
+        self.rules = list(rules or [])
+        why = ", ".join(self.rules) or "политика Cedar"
+        super().__init__(message or f"доступ в туннель {tunnel} к {dest} запрещён Cedar ({why})")
 
 
 class MfaRequiredError(TunnelError):
@@ -32,6 +44,9 @@ class MfaRequiredError(TunnelError):
         self.tunnel = tunnel
         self.state = state
         self.challenge_id = challenge_id
+
+
+SubprocessRunner = Callable[..., Awaitable[Any]]
 
 
 class TunnelState(str, Enum):
@@ -59,12 +74,31 @@ class TunnelPlugin(ABC):
         self.cfg = cfg
         self.audit = audit
         self.mfa = mfa
+        self.dns: list[str] = list(cfg.get("dns") or [])
+        self.via: str | None = str(cfg["via"]).strip().lower() if cfg.get("via") else None
+        self.via_tunnel: TunnelPlugin | None = None
         self.state: TunnelState = TunnelState.STOPPED
         self.last_error: str = ""
         self.started_at: float | None = None
         self.connected_at: float | None = None
         self.active_connections: int = 0
         self.total_connections: int = 0
+
+    def set_via_tunnel(self, parent: TunnelPlugin | None) -> None:
+        """Привязать родительский туннель для цепочек `via: <имя>`."""
+        self.via_tunnel = parent
+
+    async def resolve_host(self, host: str, timeout: float = 5.0) -> str:
+        """Разрешить имя хоста через per-tunnel `dns: [...]` (если задано); иначе вернуть `host` как есть."""
+        if not self.dns:
+            return host
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            return host.strip("[]")
+        except ValueError:
+            pass
+        ips = await resolve_via_dns(host, self.dns, timeout=timeout)
+        return ips[0]
 
     @classmethod
     def validate_config(cls, cfg: dict[str, Any]) -> None:
@@ -119,7 +153,7 @@ class TunnelPlugin(ABC):
         if st == "authenticated":
             code = self.mfa.pop_secret_credential()
             await self.on_mfa_authenticated(code)
-        elif st == "pending_mfa":
+        elif st in ("pending_mfa", "push_sent"):
             if self.state in (TunnelState.STARTING, TunnelState.NEEDS_MFA, TunnelState.STOPPED):
                 self.state = TunnelState.PENDING_MFA
         return res
@@ -159,6 +193,10 @@ class TunnelPlugin(ABC):
             "connected_at": self.connected_at,
             "mfa": self.mfa.status() if self.mfa is not None else {"enabled": False, "state": "none"},
         }
+        if self.dns:
+            out["dns"] = list(self.dns)
+        if self.via:
+            out["via"] = self.via
         if self.last_error:
             out["error"] = self.last_error[:300]
         return out
@@ -220,3 +258,160 @@ async def dial_socks5(proxy_host: str, proxy_port: int, target_host: str, target
         except Exception:  # noqa: BLE001
             pass
         raise
+
+
+def parse_credentials(raw: str) -> tuple[str, str]:
+    """Разобрать учётные данные из переменной окружения: `user\\npassword` или `user:password`."""
+    text = raw.strip()
+    if "\n" in text:
+        lines = [ln.rstrip("\r") for ln in text.splitlines()]
+        return lines[0], lines[1] if len(lines) > 1 else ""
+    if ":" in text:
+        u, p = text.split(":", 1)
+        return u, p
+    return text, ""
+
+
+def parse_host_port(addr: str, default_port: int | None = None) -> tuple[str, int]:
+    """Разобрать `host:port` (или `[ipv6]:port`, или `host` при заданном `default_port`)."""
+    s = addr.strip()
+    if not s:
+        raise ValueError("пустой адрес host:port")
+    if s.startswith("["):
+        end = s.find("]")
+        if end < 0:
+            raise ValueError(f"незакрытая скобка IPv6: {addr}")
+        host = s[1:end]
+        rest = s[end + 1:]
+        if not rest:
+            if default_port is None:
+                raise ValueError(f"ожидается host:port, получено {addr}")
+            return host, default_port
+        if rest.startswith(":") and rest[1:].isdigit() and 0 < int(rest[1:]) < 65536:
+            return host, int(rest[1:])
+        raise ValueError(f"некорректный порт в {addr}")
+    if s.count(":") == 1:
+        host, ps = s.rsplit(":", 1)
+        if not host or not ps.isdigit() or not 0 < int(ps) < 65536:
+            raise ValueError(f"ожидается host:port, получено {addr}")
+        return host, int(ps)
+    if default_port is not None:
+        return s, default_port
+    raise ValueError(f"ожидается host:port, получено {addr}")
+
+
+def pick_free_port(host: str = "127.0.0.1") -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
+
+
+def parse_dns_server(raw: str) -> tuple[str, int]:
+    """Разобрать адрес DNS-сервера `ip` или `ip:port` / `[ipv6]:port` (порт по умолчанию 53)."""
+    s = str(raw).strip()
+    if not s:
+        raise ValueError("пустой адрес DNS-сервера")
+    try:
+        ip = ipaddress.ip_address(s.strip("[]"))
+        return str(ip), 53
+    except ValueError:
+        pass
+    host, port = parse_host_port(s)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        raise ValueError(f"DNS-сервер должен быть IP-адресом (или IP:порт), получено: {raw}") from None
+    return str(ip), port
+
+
+def _skip_dns_name(data: bytes, offset: int) -> int:
+    n = len(data)
+    while offset < n:
+        ln = data[offset]
+        if ln == 0:
+            return offset + 1
+        if (ln & 0xC0) == 0xC0:
+            if offset + 2 > n:
+                raise TunnelError("DNS: обрезанный указатель имени")
+            return offset + 2
+        offset += 1 + ln
+    raise TunnelError("DNS: обрезанное имя в ответе")
+
+
+def build_dns_query(host: str, qtype: int = 1, txid: int | None = None) -> tuple[int, bytes]:
+    """Собрать минимальный RFC 1035 DNS-запрос (чистый stdlib; qtype 1=A, 28=AAAA)."""
+    tid = random.randint(1, 65535) if txid is None else (int(txid) & 0xFFFF)
+    labels = [p.encode("idna") for p in host.strip().rstrip(".").split(".") if p]
+    if not labels or any(len(lb) > 63 for lb in labels):
+        raise TunnelError(f"DNS: некорректное имя хоста '{host}'")
+    qname = b"".join(bytes([len(lb)]) + lb for lb in labels) + b"\x00"
+    header = struct.pack("!HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+    question = qname + struct.pack("!HH", qtype, 1)
+    return tid, header + question
+
+
+def parse_dns_response(data: bytes, expected_txid: int) -> list[str]:
+    """Разобрать RFC 1035 DNS-ответ и вернуть список IPv4/IPv6-адресов из секции Answer."""
+    if len(data) < 12:
+        raise TunnelError("DNS: слишком короткий ответ")
+    txid, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", data[:12])
+    if txid != expected_txid:
+        raise TunnelError("DNS: несовпадение идентификатора транзакции")
+    rcode = flags & 0x0F
+    if rcode != 0 or ancount == 0:
+        return []
+    off = 12
+    for _ in range(qdcount):
+        off = _skip_dns_name(data, off) + 4
+    ips: list[str] = []
+    for _ in range(ancount):
+        if off >= len(data):
+            break
+        off = _skip_dns_name(data, off)
+        if off + 10 > len(data):
+            break
+        rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", data[off:off + 10])
+        off += 10
+        rdata = data[off:off + rdlen]
+        off += rdlen
+        if rtype == 1 and len(rdata) == 4:
+            ips.append(socket.inet_ntop(socket.AF_INET, rdata))
+        elif rtype == 28 and len(rdata) == 16:
+            ips.append(socket.inet_ntop(socket.AF_INET6, rdata))
+    return ips
+
+
+def _udp_dns_query(server_ip: str, server_port: int, packet: bytes, timeout: float) -> bytes:
+    ip = ipaddress.ip_address(server_ip)
+    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        sock.sendto(packet, (server_ip, server_port))
+        resp, _ = sock.recvfrom(4096)
+        return resp
+
+
+async def resolve_via_dns(host: str, servers: list[str], timeout: float = 5.0) -> list[str]:
+    """Разрешить имя хоста через указанные DNS-серверы туннеля (`dns: ['10.10.10.10']`)."""
+    clean = host.strip().strip("[]")
+    try:
+        ipaddress.ip_address(clean)
+        return [clean]
+    except ValueError:
+        pass
+    if not servers:
+        raise TunnelError(f"DNS: не заданы серверы для разрешения {host}")
+    last_err: Exception | None = None
+    for srv in servers:
+        sip, sport = parse_dns_server(srv)
+        for qtype in (1, 28):  # сначала A, затем AAAA
+            try:
+                tid, pkt = build_dns_query(clean, qtype=qtype)
+                resp = await asyncio.to_thread(_udp_dns_query, sip, sport, pkt, timeout)
+                ips = parse_dns_response(resp, tid)
+                if ips:
+                    return ips
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+    detail = f": {last_err}" if last_err else ""
+    raise TunnelError(f"DNS ({', '.join(servers)}): не удалось разрешить '{host}'{detail}")

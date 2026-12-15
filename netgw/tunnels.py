@@ -21,15 +21,19 @@ from typing import Any, Callable
 
 from .audit import Audit
 from .tunnel_plugins import (
+    CedarDeniedError,
     MfaHandler,
     MfaRequiredError,
+    PushMfaProvider,
     TunnelError,
     TunnelPlugin,
     TunnelState,
+    create_mfa_handler,
     get_plugin_class,
     list_plugins,
     load_plugin,
     load_plugins_dir,
+    parse_dns_server,
     register_plugin,
 )
 from .tunnel_plugins.mfa import DECISION_ROUTES, MFA_KINDS, MFA_MODES, TOTP_ALGORITHMS, parse_duration
@@ -209,23 +213,28 @@ def check_mfa_config(raw: Any, where: str) -> dict[str, Any]:
         raise ConfigError(f"{where}.kind: нужен один из {', '.join(MFA_KINDS)}")
     m["kind"] = kind
 
-    mode = str(m.get("mode") or ("code" if kind == "totp" else "code")).strip().lower()
+    default_mode = "push_notify" if kind == "push" else "code"
+    mode = str(m.get("mode") or default_mode).strip().lower()
     if mode not in MFA_MODES:
-        raise ConfigError(f"{where}.mode: code или push")
+        raise ConfigError(f"{where}.mode: {', '.join(MFA_MODES)}")
     m["mode"] = mode
 
     try:
         ttl = parse_duration(m.get("session_ttl"), 28800.0)
         reauth = parse_duration(m.get("reauth_before_s"), 300.0)
-        due = parse_duration(m.get("due"), 600.0)
+        timeout_s = parse_duration(m.get("timeout_s"), 180.0)
+        due = parse_duration(m.get("due"), timeout_s if kind == "push" else 600.0)
     except ValueError as e:
         raise ConfigError(f"{where}: {e}") from None
     if ttl <= 0:
         raise ConfigError(f"{where}.session_ttl: должен быть > 0")
+    if timeout_s <= 0:
+        raise ConfigError(f"{where}.timeout_s: должен быть > 0")
     if due <= 0:
         raise ConfigError(f"{where}.due: должен быть > 0")
     m["session_ttl"] = ttl
     m["reauth_before_s"] = reauth
+    m["timeout_s"] = timeout_s
     m["due_s"] = due
 
     if kind == "totp":
@@ -241,7 +250,7 @@ def check_mfa_config(raw: Any, where: str) -> dict[str, Any]:
         if alg not in TOTP_ALGORITHMS:
             raise ConfigError(f"{where}.algorithm: {', '.join(TOTP_ALGORITHMS)}")
         m["digits"], m["period"], m["algorithm"] = digits, period, alg
-    elif kind == "decision":
+    elif kind in ("decision", "push"):
         durl = str(m.get("decision_url") or "").strip()
         if durl and not durl.startswith(("http://", "https://")):
             raise ConfigError(f"{where}.decision_url: нужен адрес http:// или https://")
@@ -259,6 +268,8 @@ def check_mfa_config(raw: Any, where: str) -> dict[str, Any]:
         if purl and not purl.startswith(("http://", "https://")):
             raise ConfigError(f"{where}.poll_url: нужен адрес http:// или https://")
         m["poll_interval_s"] = float(m.get("poll_interval_s", 5.0))
+        if m.get("prompt") is not None:
+            m["prompt"] = str(m["prompt"]).strip()
     elif kind == "webhook":
         wurl = str(m.get("webhook_url") or "").strip()
         if not wurl.startswith(("http://", "https://")):
@@ -321,6 +332,39 @@ def check_tunnels(raw: Any, default_ports: list[int], global_plugins_dir: str | 
         if t.get("mfa") is not None:
             t["mfa"] = check_mfa_config(t["mfa"], f"tunnels.{name}.mfa")
 
+        # per-tunnel custom DNS resolvers: dns: ["10.10.10.10"] или ["10.10.10.10:53"]
+        dns_raw = t.get("dns")
+        dns_list: list[str] = []
+        if dns_raw is not None:
+            if isinstance(dns_raw, str):
+                dns_raw = [dns_raw]
+            if not isinstance(dns_raw, list):
+                raise ConfigError(f"tunnels.{name}.dns: список IP-адресов DNS-серверов")
+            for srv in dns_raw:
+                try:
+                    dip, dport = parse_dns_server(str(srv))
+                except ValueError as e:
+                    raise ConfigError(f"tunnels.{name}.dns: {e}") from None
+                if ":" in dip and dport != 53:
+                    dns_list.append(f"[{dip}]:{dport}")
+                elif dport != 53:
+                    dns_list.append(f"{dip}:{dport}")
+                else:
+                    dns_list.append(dip)
+        t["dns"] = dns_list
+
+        # цепочка туннелей: via: "<имя родительского туннеля>"
+        via_raw = t.get("via")
+        if via_raw is not None and str(via_raw).strip():
+            via_name = str(via_raw).strip().lower()
+            if not TUNNEL_NAME_RE.match(via_name):
+                raise ConfigError(f"tunnels.{name}.via: некорректное имя родительского туннеля '{via_raw}'")
+            if via_name == name:
+                raise ConfigError(f"tunnels.{name}.via: туннель не может ссылаться сам на себя")
+            t["via"] = via_name
+        else:
+            t["via"] = None
+
         # проверка ports: {15433: "sql.corp.local:1433"} или {15433: {"target": "...", "clients": [...], "bind": "..."}}
         ports_out: dict[int, dict[str, Any]] = {}
         for lport_raw, pspec in (t.get("ports") or {}).items():
@@ -338,15 +382,20 @@ def check_tunnels(raw: Any, default_ports: list[int], global_plugins_dir: str | 
                 target = parse_tunnel_target(pspec.get("target", ""), f"tunnels.{name}.ports.{lport}", require_port=True)
                 bind = str(pspec.get("bind") or t["options"].get("ports_bind") or "0.0.0.0")
                 clients = [str(c) for c in (pspec.get("clients") or [])]
+                port_client = str(pspec.get("client") or "").strip() or None
             else:
                 target = parse_tunnel_target(pspec, f"tunnels.{name}.ports.{lport}", require_port=True)
                 bind = str(t["options"].get("ports_bind") or "0.0.0.0")
                 clients = []
+                port_client = None
             if not pattern_is_subset(target, t["allow"], dports):
                 raise ConfigError(
                     f"tunnels.{name}.ports.{lport}: цель {target} не разрешена списком tunnels.{name}.allow"
                 )
-            ports_out[lport] = {"target": target, "bind": bind, "clients": clients}
+            pentry: dict[str, Any] = {"target": target, "bind": bind, "clients": clients}
+            if port_client:
+                pentry["client"] = port_client
+            ports_out[lport] = pentry
         t["ports"] = ports_out
 
         # валидация специфичных опций самого плагина
@@ -358,21 +407,38 @@ def check_tunnels(raw: Any, default_ports: list[int], global_plugins_dir: str | 
             raise ConfigError(f"tunnels.{name}: {e}") from None
 
         out[name] = t
+
+    # проверка ссылок `via:` и отсутствия циклов
+    for name, t in out.items():
+        parent = t.get("via")
+        if parent and parent not in out:
+            raise ConfigError(f"tunnels.{name}.via: родительский туннель '{parent}' не описан в секции tunnels")
+        seen = {name}
+        cur = parent
+        while cur:
+            if cur in seen:
+                raise ConfigError(f"tunnels.{name}.via: обнаружен цикл цепочки туннелей через '{cur}'")
+            seen.add(cur)
+            cur = out[cur].get("via")
+
     return out
 
 
 # менеджер туннелей, TCP-проброс и повышение data_class сессии ---------------------------------------------------------
 
 class TunnelManager:
-    """Управляет жизненным циклом всех плагинов туннелей, TCP-пробросами `ports:`, MFA и классами сессий."""
+    """Управляет жизненным циклом всех плагинов туннелей, TCP-пробросами `ports:`, MFA, Cedar и классами сессий."""
 
     def __init__(self, cfg: dict[str, Any], audit: Audit,
-                 mfa_http_post: Any = None, mfa_http_get: Any = None, clock: Callable[[], float] | None = None):
+                 mfa_http_post: Any = None, mfa_http_get: Any = None, clock: Callable[[], float] | None = None,
+                 cedar_policy: Any = None):
         self.cfg = cfg
         self.audit = audit
         self._mfa_http_post = mfa_http_post
         self._mfa_http_get = mfa_http_get
         self._clock = clock or time.time
+        self._explicit_cedar = cedar_policy is not None
+        self.cedar: Any = cedar_policy if cedar_policy is not None else self._make_cedar(cfg)
 
         self.plugins: dict[str, TunnelPlugin] = {}
         self._forwarders: dict[tuple[str, int], asyncio.AbstractServer] = {}
@@ -383,23 +449,64 @@ class TunnelManager:
         self._class_rank = {c["id"]: i for i, c in enumerate(cfg.get("classes") or [])}
         self._build_plugins(cfg)
 
+    @staticmethod
+    def _make_cedar(cfg: dict[str, Any]) -> Any:
+        if not cfg.get("cedar"):
+            return None
+        from .cedar import Policy as CedarPolicy
+        return CedarPolicy(cfg["cedar"])
+
+    @staticmethod
+    def _ordered_names(tunnels_cfg: dict[str, dict[str, Any]]) -> list[str]:
+        """Топологический порядок туннелей: родительские (`via:`) раньше дочерних."""
+        order: list[str] = []
+        visited: set[str] = set()
+
+        def visit(n: str) -> None:
+            if n in visited or n not in tunnels_cfg:
+                return
+            visited.add(n)
+            parent = tunnels_cfg[n].get("via")
+            if parent and parent in tunnels_cfg:
+                visit(parent)
+            order.append(n)
+
+        for name in tunnels_cfg:
+            visit(name)
+        return order
+
     def _build_plugins(self, cfg: dict[str, Any]) -> None:
         tunnels_cfg = cfg.get("tunnels") or {}
         org = str(cfg.get("org") or "")
-        for name, tcfg in tunnels_cfg.items():
+        for name in self._ordered_names(tunnels_cfg):
+            tcfg = tunnels_cfg[name]
             cls = get_plugin_class(kind=tcfg.get("kind"), plugin=tcfg.get("plugin"),
                                    plugins_dir=tcfg.get("plugins_dir"))
             mfa_handler = None
             if tcfg.get("mfa"):
-                mfa_handler = MfaHandler(
+                mfa_handler = create_mfa_handler(
                     tcfg["mfa"], org=org, audit=self.audit,
                     http_post=self._mfa_http_post, http_get=self._mfa_http_get, clock=self._clock,
                 )
-            self.plugins[name] = cls(name, tcfg, audit=self.audit, mfa=mfa_handler)
+            plugin = cls(name, tcfg, audit=self.audit, mfa=mfa_handler)
+            self.plugins[name] = plugin
+        self._link_via_tunnels(tunnels_cfg)
+
+    def _link_via_tunnels(self, tunnels_cfg: dict[str, dict[str, Any]]) -> None:
+        for name, tcfg in tunnels_cfg.items():
+            plugin = self.plugins.get(name)
+            if plugin is None:
+                continue
+            parent_name = tcfg.get("via")
+            plugin.set_via_tunnel(self.plugins.get(parent_name) if parent_name else None)
 
     async def start(self, start_supervisor: bool = True) -> None:
-        """Запустить все настроенные туннели и TCP-пробросы `ports:`."""
-        for name, plugin in self.plugins.items():
+        """Запустить все настроенные туннели (в топологическом порядке `via:`) и TCP-пробросы `ports:`."""
+        tunnels_cfg = self.cfg.get("tunnels") or {}
+        for name in self._ordered_names(tunnels_cfg):
+            plugin = self.plugins.get(name)
+            if plugin is None:
+                continue
             try:
                 await plugin.start()
             except Exception as e:  # noqa: BLE001 – падение одного туннеля не роняет шлюз
@@ -427,21 +534,38 @@ class TunnelManager:
                 pass
             self._forwarders.pop(key, None)
         self.bound_ports.clear()
-        for plugin in list(self.plugins.values()):
+        # останавливаем дочерние туннели раньше родительских
+        tunnels_cfg = self.cfg.get("tunnels") or {}
+        ordered = list(reversed(self._ordered_names(tunnels_cfg)))
+        for name in self.plugins:
+            if name not in ordered:
+                ordered.append(name)
+        for name in ordered:
+            plugin = self.plugins.get(name)
+            if plugin is None:
+                continue
             try:
                 await plugin.stop()
             except Exception:  # noqa: BLE001
                 pass
 
     async def reload(self, new_cfg: dict[str, Any]) -> None:
-        """Перечитать секцию `tunnels:` без перезапуска шлюза."""
+        """Перечитать секцию `tunnels:` (и `cedar:`) без перезапуска шлюза."""
         old_tunnels = self.cfg.get("tunnels") or {}
         new_tunnels = new_cfg.get("tunnels") or {}
         self.cfg = new_cfg
         self._class_rank = {c["id"]: i for i, c in enumerate(new_cfg.get("classes") or [])}
+        if not self._explicit_cedar:
+            self.cedar = self._make_cedar(new_cfg)
 
-        # остановить удалённые и изменившиеся
+        # остановить удалённые и изменившиеся (сначала дочерние)
+        old_order = list(reversed(self._ordered_names(old_tunnels)))
         for name in list(self.plugins):
+            if name not in old_order:
+                old_order.append(name)
+        for name in old_order:
+            if name not in self.plugins:
+                continue
             if name not in new_tunnels or new_tunnels[name] != old_tunnels.get(name):
                 await self._stop_forwarders_for(name)
                 try:
@@ -450,19 +574,23 @@ class TunnelManager:
                     pass
                 self.plugins.pop(name, None)
 
-        # запустить новые и изменившиеся
+        # запустить новые и изменившиеся (сначала родительские)
         org = str(new_cfg.get("org") or "")
-        for name, tcfg in new_tunnels.items():
+        for name in self._ordered_names(new_tunnels):
+            tcfg = new_tunnels[name]
             if name in self.plugins:
                 continue
             cls = get_plugin_class(kind=tcfg.get("kind"), plugin=tcfg.get("plugin"),
                                    plugins_dir=tcfg.get("plugins_dir"))
             mfa_handler = (
-                MfaHandler(tcfg["mfa"], org=org, audit=self.audit,
-                           http_post=self._mfa_http_post, http_get=self._mfa_http_get, clock=self._clock)
+                create_mfa_handler(tcfg["mfa"], org=org, audit=self.audit,
+                                   http_post=self._mfa_http_post, http_get=self._mfa_http_get, clock=self._clock)
                 if tcfg.get("mfa") else None
             )
             plugin = cls(name, tcfg, audit=self.audit, mfa=mfa_handler)
+            parent_name = tcfg.get("via")
+            if parent_name:
+                plugin.set_via_tunnel(self.plugins.get(parent_name))
             self.plugins[name] = plugin
             try:
                 await plugin.start()
@@ -470,9 +598,52 @@ class TunnelManager:
                 plugin.state = TunnelState.ERROR
                 plugin.last_error = str(e)[:300]
             await self._start_forwarders_for(name)
+        self._link_via_tunnels(new_tunnels)
 
     def get(self, name: str) -> TunnelPlugin | None:
         return self.plugins.get(name)
+
+    def evaluate_cedar(
+        self,
+        client: str,
+        tunnel_name: str,
+        host: str,
+        port: int,
+        *,
+        port_forward: bool = False,
+        status: str = "active",
+        untrusted: bool = False,
+    ) -> tuple[bool, str, list[str]]:
+        """Проверить политику Cedar для подключения к туннелю.
+
+        Возвращает `(proceed, decision, rules)`:
+        - без Cedar или при allow → `(True, "allow", rules)`;
+        - при запрете в `mode: enforce` → `(False, "deny", rules)`;
+        - при запрете в `mode: monitor` → `(True, "would_deny", rules)`.
+        """
+        if self.cedar is None:
+            return True, "allow", []
+        tcfg = (self.cfg.get("tunnels") or {}).get(tunnel_name) or {}
+        plugin = self.plugins.get(tunnel_name)
+        tkind = plugin.kind if plugin is not None else str(tcfg.get("kind") or "custom")
+        dc = str(tcfg.get("data_class") or "public")
+        dest = f"{host}:{port}"
+        res = self.cedar.decide_tunnel(
+            client=client,
+            tunnel=tunnel_name,
+            tunnel_kind=tkind,
+            dest=dest,
+            data_class=dc,
+            status=status,
+            via=tcfg.get("via"),
+            port_forward=port_forward,
+            untrusted=untrusted,
+        )
+        if res.allow:
+            return True, "allow", list(res.rules)
+        if getattr(self.cedar, "mode", "monitor") == "enforce":
+            return False, "deny", list(res.rules)
+        return True, "would_deny", list(res.rules)
 
     def target_allowed(self, tunnel_name: str, host: str, port: int) -> str | None:
         """Вернуть совпавший шаблон из `tunnels.<name>.allow` или None."""
@@ -486,13 +657,27 @@ class TunnelManager:
         return None
 
     async def dial(self, tunnel_name: str, host: str, port: int, client: str = "-",
-                   timeout: float = 15.0) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        """Установить соединение `(host, port)` через плагин туннеля с проверкой allow и MFA."""
+                   timeout: float = 15.0, *, check_cedar: bool = True,
+                   port_forward: bool = False) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Установить соединение `(host, port)` через плагин туннеля с проверкой allow, Cedar и MFA."""
         plugin = self.plugins.get(tunnel_name)
         if plugin is None:
             raise TunnelError(f"туннель {tunnel_name} не найден")
         if self.target_allowed(tunnel_name, host, port) is None:
             raise TunnelError(f"адрес {host}:{port} не разрешён списком allow туннеля {tunnel_name}")
+
+        if check_cedar and self.cedar is not None:
+            proceed, cdec, crules = self.evaluate_cedar(client, tunnel_name, host, port, port_forward=port_forward)
+            tcfg = (self.cfg.get("tunnels") or {}).get(tunnel_name) or {}
+            if not proceed:
+                self.audit.emit("tunnel", client=client, tunnel=tunnel_name, plugin=plugin.kind,
+                                dest=f"{host}:{port}", data_class=tcfg.get("data_class"),
+                                decision="deny", rule="cedar", rules=crules)
+                raise CedarDeniedError(tunnel_name, f"{host}:{port}", rules=crules)
+            if cdec == "would_deny":
+                self.audit.emit("tunnel", client=client, tunnel=tunnel_name, plugin=plugin.kind,
+                                dest=f"{host}:{port}", data_class=tcfg.get("data_class"),
+                                decision="would_deny", rule="cedar", rules=crules)
 
         # если нужен MFA: для TOTP он сразу переавторизуется, для decision/webhook создаст запрос и вернёт MfaRequiredError
         if plugin.needs_mfa():
@@ -628,30 +813,59 @@ class TunnelManager:
         peer = (writer.get_extra_info("peername") or ("?",))[0]
         dest = f"{target_host}:{target_port}"
         tcfg = (self.cfg.get("tunnels") or {}).get(tunnel_name) or {}
+        pspec = (tcfg.get("ports") or {}).get(listen_port) or {}
+        port_client = str(pspec.get("client") or f"port:{listen_port}")
         dc = tcfg.get("data_class")
         plugin = self.plugins.get(tunnel_name)
         t0 = time.time()
         up_w: asyncio.StreamWriter | None = None
         connected = False
+
+        # проверка политики Cedar на каждом локальном TCP-пробросе
+        port_decision = "allow"
+        port_rule = f"port:{listen_port}"
+        cedar_extra: dict[str, Any] = {}
+        if self.cedar is not None:
+            proceed, cdec, crules = self.evaluate_cedar(
+                port_client, tunnel_name, target_host, target_port, port_forward=True
+            )
+            if not proceed:
+                self.audit.emit("tunnel_port", client=port_client, tunnel=tunnel_name,
+                                plugin=plugin.kind if plugin else None,
+                                mfa_state=plugin.mfa_state if plugin else "none",
+                                peer=peer, listen_port=listen_port, dest=dest, data_class=dc,
+                                decision="deny", rule="cedar", rules=crules)
+                writer.close()
+                return
+            if cdec == "would_deny":
+                port_decision = "would_deny"
+                port_rule = "cedar"
+                cedar_extra["rules"] = crules
+
         try:
-            up_r, up_w = await self.dial(tunnel_name, target_host, target_port, client=f"port:{listen_port}")
+            up_r, up_w = await self.dial(
+                tunnel_name, target_host, target_port, client=port_client, check_cedar=False, port_forward=True
+            )
             connected = True
         except MfaRequiredError as e:
-            self.audit.emit("tunnel_port", tunnel=tunnel_name, plugin=plugin.kind if plugin else None,
+            self.audit.emit("tunnel_port", client=port_client, tunnel=tunnel_name,
+                            plugin=plugin.kind if plugin else None,
                             mfa_state=e.state, peer=peer, listen_port=listen_port, dest=dest, data_class=dc,
                             decision="deny", rule="mfa-required")
             writer.close()
             return
         except (TunnelError, OSError, asyncio.TimeoutError) as e:
-            self.audit.emit("tunnel_port", tunnel=tunnel_name, plugin=plugin.kind if plugin else None,
+            self.audit.emit("tunnel_port", client=port_client, tunnel=tunnel_name,
+                            plugin=plugin.kind if plugin else None,
                             mfa_state=plugin.mfa_state if plugin else "none", peer=peer, listen_port=listen_port,
                             dest=dest, data_class=dc, decision="error", rule="connect", error=str(e)[:200])
             writer.close()
             return
 
-        self.audit.emit("tunnel_port", phase="open", tunnel=tunnel_name, plugin=plugin.kind if plugin else None,
+        self.audit.emit("tunnel_port", phase="open", client=port_client, tunnel=tunnel_name,
+                        plugin=plugin.kind if plugin else None,
                         mfa_state=plugin.mfa_state if plugin else "none", peer=peer, listen_port=listen_port,
-                        dest=dest, data_class=dc, decision="allow", rule=f"port:{listen_port}")
+                        dest=dest, data_class=dc, decision=port_decision, rule=port_rule, **cedar_extra)
         idle = float(((self.cfg.get("egress") or {}).get("limits") or {}).get("idle_timeout_s", 300))
         counts = {"up": 0, "down": 0}
 
@@ -683,10 +897,12 @@ class TunnelManager:
                         w.close()
                 except Exception:  # noqa: BLE001
                     pass
-            self.audit.emit("tunnel_port", phase="close", tunnel=tunnel_name, plugin=plugin.kind if plugin else None,
+            self.audit.emit("tunnel_port", phase="close", client=port_client, tunnel=tunnel_name,
+                            plugin=plugin.kind if plugin else None,
                             mfa_state=plugin.mfa_state if plugin else "none", peer=peer, listen_port=listen_port,
-                            dest=dest, data_class=dc, decision="allow", rule=f"port:{listen_port}",
-                            bytes_up=counts["up"], bytes_down=counts["down"], ms=int((time.time() - t0) * 1000))
+                            dest=dest, data_class=dc, decision=port_decision, rule=port_rule,
+                            bytes_up=counts["up"], bytes_down=counts["down"], ms=int((time.time() - t0) * 1000),
+                            **cedar_extra)
 
     # фоновый контроль MFA и здоровья ---------------------------------------------------------------------------------
 
@@ -771,7 +987,7 @@ class TunnelManager:
         """Безопасная сводка секции `tunnels` для GET /v1/policy (без секретов и имён переменных)."""
         out: dict[str, Any] = {}
         for name, tcfg in (self.cfg.get("tunnels") or {}).items():
-            out[name] = {
+            entry: dict[str, Any] = {
                 "kind": tcfg.get("kind"),
                 "mode": tcfg.get("mode"),
                 "allow": tcfg.get("allow", []),
@@ -780,6 +996,11 @@ class TunnelManager:
                 "mfa": {"kind": tcfg["mfa"]["kind"], "mode": tcfg["mfa"]["mode"],
                         "session_ttl": int(tcfg["mfa"]["session_ttl"])} if tcfg.get("mfa") else None,
             }
+            if tcfg.get("dns"):
+                entry["dns"] = list(tcfg["dns"])
+            if tcfg.get("via"):
+                entry["via"] = tcfg["via"]
+            out[name] = entry
         return out
 
     def metrics(self) -> str:
@@ -800,8 +1021,10 @@ class TunnelManager:
 
 
 __all__ = [
+    "CedarDeniedError",
     "MfaHandler",
     "MfaRequiredError",
+    "PushMfaProvider",
     "TunnelError",
     "TunnelManager",
     "TunnelPlugin",

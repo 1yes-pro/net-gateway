@@ -19,19 +19,27 @@ os.environ["NETGW_API_TOKEN"] = "api-token"
 
 from netgw.api import Api, Front  # noqa: E402
 from netgw.audit import Audit  # noqa: E402
+from netgw.cedar import BASE as CEDAR_BASE, SCHEMA as CEDAR_SCHEMA, CedarDecision  # noqa: E402
 from netgw.config import ConfigError, check, client_token, load  # noqa: E402
 from netgw.dlp import Scanner  # noqa: E402
 from netgw.egress import Egress  # noqa: E402
 from netgw.tunnel_plugins import (  # noqa: E402
+    CedarDeniedError,
+    CheckPointPlugin,
+    FortinetPlugin,
     MfaHandler,
     MfaRequiredError,
     OpenVPNPlugin,
+    PushMfaProvider,
     RelayAgent,
     RelayPlugin,
+    SshPlugin,
     TunnelPlugin,
     TunnelState,
     generate_totp,
+    list_plugins,
     register_plugin,
+    resolve_via_dns,
     unregister_plugin,
     verify_totp,
 )
@@ -733,6 +741,725 @@ def test_openvpn_mgmt_mfa() -> None:
     asyncio.run(_scenario_openvpn_mgmt_mfa())
 
 
+# 7. Push MFA (PushMfaProvider, kind: push — «Контур.Коннект» / out-of-band push_notify) ------------------------------
+
+class _FakeProc:
+    """Минимальный mock подпроцесса для тестирования fortinet / checkpoint / ssh без реальных бинарников."""
+
+    def __init__(self, lines: list[bytes] | None = None, returncode: int | None = None,
+                 ready_delay: float = 0.0, ready_ok: bool | None = None):
+        self.returncode = returncode
+        self.terminated = False
+        self.killed = False
+        self.stdout = asyncio.StreamReader()
+        for ln in (lines or []):
+            self.stdout.feed_data(ln)
+        if returncode is not None:
+            self.stdout.feed_eof()
+        self._ready_delay = ready_delay
+        self._ready_ok = ready_ok
+
+    async def wait_connected(self, timeout: float) -> bool:
+        _ = timeout
+        if self._ready_delay:
+            await asyncio.sleep(self._ready_delay)
+        if self._ready_ok is not None:
+            return self._ready_ok
+        if self.returncode is not None:
+            return False
+        raw = await self.stdout.readline()
+        return b"connected" in raw.lower() or b"established" in raw.lower()
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self.returncode is None:
+            self.returncode = 0
+
+    def kill(self) -> None:
+        self.killed = True
+        if self.returncode is None:
+            self.returncode = -9
+
+    async def wait(self) -> int:
+        return int(self.returncode or 0)
+
+
+async def _start_mock_socks5(backend_port: int) -> tuple[asyncio.AbstractServer, int, list[tuple[str, int]]]:
+    """Локальный минимальный SOCKS5-сервер (RFC 1928) для проверки dial_socks5 в тестах ssh / fortinet."""
+    seen: list[tuple[str, int]] = []
+
+    async def h(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        up_w: asyncio.StreamWriter | None = None
+        try:
+            ver, nmethods = await r.readexactly(2)
+            assert ver == 5
+            await r.readexactly(nmethods)
+            w.write(b"\x05\x00")
+            await w.drain()
+            hdr = await r.readexactly(4)
+            atyp = hdr[3]
+            if atyp == 1:
+                raw_ip = await r.readexactly(4)
+                host = ".".join(str(b) for b in raw_ip)
+            elif atyp == 3:
+                ln = (await r.readexactly(1))[0]
+                host = (await r.readexactly(ln)).decode("utf-8")
+            else:
+                await r.readexactly(16)
+                host = "::1"
+            port = int.from_bytes(await r.readexactly(2), "big")
+            seen.append((host, port))
+            up_r, up_w = await asyncio.open_connection("127.0.0.1", backend_port)
+            w.write(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + backend_port.to_bytes(2, "big"))
+            await w.drain()
+
+            async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+                try:
+                    while True:
+                        chunk = await src.read(65536)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        await dst.drain()
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    try:
+                        dst.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            await asyncio.gather(pump(r, up_w), pump(up_r, w))
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            for sw in (up_w, w):
+                if sw is not None:
+                    try:
+                        sw.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    srv = await asyncio.start_server(h, "127.0.0.1", 0)
+    return srv, int(srv.sockets[0].getsockname()[1]), seen
+
+
+async def _start_mock_udp_dns(records: dict[str, str]) -> tuple[Any, int, list[str]]:
+    """Локальный UDP DNS-сервер (RFC 1035) на 127.0.0.1 для проверки per-tunnel dns: [...]."""
+    import socket
+    import struct
+
+    queries: list[str] = []
+
+    class _DnsProto(asyncio.DatagramProtocol):
+        def connection_made(self, transport: Any) -> None:
+            self.transport = transport
+
+        def datagram_received(self, data: bytes, addr: Any) -> None:
+            txid = data[:2]
+            off = 12
+            labels: list[str] = []
+            while off < len(data) and data[off] != 0:
+                ln = data[off]
+                labels.append(data[off + 1:off + 1 + ln].decode("ascii", "replace"))
+                off += 1 + ln
+            qend = off + 5  # null + qtype(2) + qclass(2)
+            qname = ".".join(labels).lower()
+            qtype = struct.unpack("!H", data[off + 1:off + 3])[0]
+            queries.append(qname)
+            ip = records.get(qname)
+            if ip and qtype == 1:
+                hdr = txid + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0)
+                ans = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(ip)
+                self.transport.sendto(hdr + data[12:qend] + ans, addr)
+            else:
+                hdr = txid + struct.pack("!HHHHH", 0x8183, 1, 0, 0, 0)
+                self.transport.sendto(hdr + data[12:qend], addr)
+
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.create_datagram_endpoint(_DnsProto, local_addr=("127.0.0.1", 0))
+    port = int(transport.get_extra_info("sockname")[1])
+    return transport, port, queries
+
+
+async def _scenario_push_mfa_and_fortinet() -> None:
+    assert {"fortinet", "checkpoint", "ssh"}.issubset(set(list_plugins())), list_plugins()
+    os.environ["NETGW_TEST_PUSH_TOK"] = "push-bearer-secret"
+    os.environ["NETGW_FORTI_CREDS"] = "gj_user\ngj_super_secret_pass"
+    os.environ["NETGW_FORTI_TOTP"] = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+    # 1) PushMfaProvider отдельно
+    posted: list[dict[str, Any]] = []
+
+    async def fake_post(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float) -> tuple[int, dict[str, Any]]:
+        posted.append({"url": url, "payload": payload, "headers": headers})
+        return 200, {"decision_id": f"push_{len(posted)}"}
+
+    buf = io.StringIO()
+    audit = Audit({}, "gj", stream=buf)
+    push = PushMfaProvider(
+        {
+            "kind": "push",
+            "decision_url": "https://cloud.1yes.pro/api/v1/decisions",
+            "token_env": "NETGW_TEST_PUSH_TOK",
+            "deciders": ["ivan@gloria-jeans.ru"],
+            "prompt": "Подтвердите Контур.Коннект",
+            "timeout_s": 180,
+            "session_ttl": 3600,
+        },
+        org="gj",
+        audit=audit,
+        http_post=fake_post,
+    )
+    res = await push.notify("gj-vpn", reason="reconnect")
+    assert res["status"] == "push_sent" and res["out_of_band"] is True and res["timeout_s"] == 180.0, res
+    assert len(posted) == 1
+    assert posted[0]["headers"]["Authorization"] == "Bearer push-bearer-secret"
+    assert posted[0]["payload"]["mode"] == "push_notify"
+    assert posted[0]["payload"]["deciders"] == ["ivan@gloria-jeans.ru"]
+    assert posted[0]["payload"]["prompt"] == "Подтвердите Контур.Коннект"
+    assert posted[0]["payload"]["timeout_s"] == 180
+    assert push.state == "pending_mfa" and push.status()["out_of_band"] is True
+    assert "push-bearer-secret" not in json.dumps(push.status())
+
+    push.mark_approved("gj-vpn")
+    assert push.is_authenticated() and push.state == "authenticated"
+
+    # 2) FortinetPlugin: конфигурация, build_command, failover gateways и push MFA
+    cfg = check({
+        "org": "gj",
+        "mode": "enforce",
+        "tunnels": {
+            "gj-vpn": {
+                "kind": "fortinet",
+                "mode": "userspace",
+                "gateways": ["vpn1.gj.ru:443", "vpn2.gj.ru:8443"],
+                "credentials_env": "NETGW_FORTI_CREDS",
+                "dns": ["10.50.0.10"],
+                "allow": ["erp.gj.internal:443"],
+                "data_class": "personal",
+                "options": {
+                    "servercert": "pin-sha256:abc123",
+                    "realm": "staff",
+                    "skip_socks_probe": True,
+                },
+                "mfa": {
+                    "kind": "push",
+                    "mode": "push_notify",
+                    "decision_url": "https://cloud.1yes.pro/api/v1/decisions",
+                    "token_env": "NETGW_TEST_PUSH_TOK",
+                    "deciders": ["ivan@gloria-jeans.ru"],
+                    "prompt": "Нажмите Одобрить в Контур.Коннект",
+                    "timeout_s": 180,
+                },
+            },
+        },
+    })
+    spawned: list[dict[str, Any]] = []
+
+    async def fake_forti_runner(cmd: list[str], stdin_data: bytes | None, env: dict[str, str] | None) -> _FakeProc:
+        spawned.append({"cmd": list(cmd), "stdin": stdin_data})
+        # первый шлюз vpn1.gj.ru:443 падает -> failover на vpn2.gj.ru:8443!
+        if cmd[-1] == "vpn1.gj.ru:443":
+            return _FakeProc(returncode=1)
+        return _FakeProc(lines=[b"CSTP connected\n"], ready_delay=0.02)
+
+    tcfg = cfg["tunnels"]["gj-vpn"]
+    tcfg["options"]["runner"] = fake_forti_runner
+    tm = TunnelManager(cfg, audit, mfa_http_post=fake_post)
+    await tm.start(start_supervisor=False)
+
+    fplug = tm.get("gj-vpn")
+    assert isinstance(fplug, FortinetPlugin)
+    assert fplug.state == TunnelState.CONNECTED
+    assert fplug.active_gateway == "vpn2.gj.ru:8443"
+    assert isinstance(fplug.mfa, PushMfaProvider) and fplug.mfa.is_authenticated()
+    assert len(spawned) == 2
+    assert "--protocol=fortinet" in spawned[1]["cmd"]
+    assert "--script-tun" in spawned[1]["cmd"]
+    assert "--servercert" in spawned[1]["cmd"] and "pin-sha256:abc123" in spawned[1]["cmd"]
+    assert "--auth-timeout" in spawned[1]["cmd"] and "180" in spawned[1]["cmd"]
+    assert "gj_super_secret_pass" not in " ".join(spawned[1]["cmd"])
+    assert spawned[1]["stdin"] == b"gj_super_secret_pass\n"
+    assert len(posted) == 2 and posted[1]["payload"]["tunnel"] == "gj-vpn"
+    # Секреты не попали ни в статус, ни в журнал
+    all_out = json.dumps(fplug.status()) + buf.getvalue()
+    assert "gj_super_secret_pass" not in all_out and "push-bearer-secret" not in all_out
+    assert fplug.status()["dns"] == ["10.50.0.10"]
+
+    # Проверка tun-режима и TOTP stdin
+    ft_tun = FortinetPlugin("ft-tun", {
+        "kind": "fortinet", "mode": "tun", "gateway": "vpn.corp.ru", "allow": ["a:443"],
+    })
+    tun_cmd = ft_tun.build_command("vpn.corp.ru:443", user="bob")
+    assert "--interface" in tun_cmd and "--script-tun" not in tun_cmd
+    assert FortinetPlugin.build_stdin_payload("pw", "123456") == b"pw\n123456\n"
+
+    # Негативные проверки конфигурации fortinet
+    for bad in (
+        {"tunnels": {"f": {"kind": "fortinet", "allow": ["a:443"]}}},
+        {"tunnels": {"f": {"kind": "fortinet", "mode": "bogus", "gateway": "v:443", "allow": ["a:443"]}}},
+    ):
+        try:
+            check(bad)
+            raise AssertionError(f"должен был отклонить: {bad}")
+        except ConfigError:
+            pass
+
+    await tm.stop()
+
+
+def test_push_mfa_and_fortinet() -> None:
+    asyncio.run(_scenario_push_mfa_and_fortinet())
+
+
+# 8. Check Point SNX + per-tunnel custom DNS (реальный локальный UDP DNS) ---------------------------------------------
+
+async def _scenario_checkpoint_and_dns() -> None:
+    os.environ["NETGW_MFG_CREDS"] = "mfg_user\nmfg_secret_pw"
+    echo_srv, echo_port, echo_got = await start_echo_server()
+    dns_transport, dns_port, dns_queries = await _start_mock_udp_dns({
+        "haproxy-internal.mfg.local": "127.0.0.1",
+        "api.mfg.internal": "127.0.0.1",
+    })
+
+    try:
+        # Проверка чистого stdlib RFC 1035 резолвера напрямую
+        ips = await resolve_via_dns("haproxy-internal.mfg.local", [f"127.0.0.1:{dns_port}"])
+        assert ips == ["127.0.0.1"], ips
+
+        # Проверка сборки команд для snx-rs / snx / custom
+        cp_rs = CheckPointPlugin("cp1", {
+            "kind": "checkpoint", "gateway": "mfgvpn.melonfashion.ru", "backend": "snx-rs",
+            "dns": ["10.10.10.10"], "allow": ["api.mfg.internal:443"],
+        })
+        cmd_rs = cp_rs.build_command(user="mfg_user")
+        assert cmd_rs[:5] == ["snx-rs", "--server", "mfgvpn.melonfashion.ru", "--username", "mfg_user"], cmd_rs
+        assert "mfg_secret_pw" not in " ".join(cmd_rs)
+
+        cp_snx = CheckPointPlugin("cp2", {
+            "kind": "checkpoint", "gateway": "mfgvpn.melonfashion.ru:4443", "backend": "snx",
+            "allow": ["api.mfg.internal:443"],
+        })
+        cmd_snx = cp_snx.build_command(user="mfg_user")
+        assert cmd_snx == ["snx", "-s", "mfgvpn.melonfashion.ru", "-u", "mfg_user", "-p", "4443"], cmd_snx
+
+        cp_cust = CheckPointPlugin("cp3", {
+            "kind": "checkpoint", "gateway": "mfgvpn.melonfashion.ru", "backend": "custom",
+            "dns": ["10.10.10.10"], "allow": ["api.mfg.internal:443"],
+            "options": {"command": "/opt/snx-wrap --gw {host}:{port} --u {user} --dns {dns}"},
+        })
+        cmd_cust = cp_cust.build_command(user="mfg_user")
+        assert cmd_cust == ["/opt/snx-wrap", "--gw", "mfgvpn.melonfashion.ru:443", "--u", "mfg_user", "--dns", "10.10.10.10"], cmd_cust
+
+        # Полный цикл CheckPointPlugin с mock runner + per-tunnel custom DNS -> dial() к реальному echo-серверу
+        spawned: list[dict[str, Any]] = []
+
+        async def fake_cp_runner(cmd: list[str], stdin_data: bytes | None, env: dict[str, str] | None) -> _FakeProc:
+            spawned.append({"cmd": list(cmd), "stdin": stdin_data})
+            return _FakeProc(lines=[b"SNX - Connected\n"])
+
+        cfg = check({
+            "org": "mfg",
+            "mode": "enforce",
+            "tunnels": {
+                "mfg-vpn": {
+                    "kind": "checkpoint",
+                    "gateway": "mfgvpn.melonfashion.ru",
+                    "backend": "snx-rs",
+                    "credentials_env": "NETGW_MFG_CREDS",
+                    "dns": [f"127.0.0.1:{dns_port}"],
+                    "allow": [f"api.mfg.internal:{echo_port}"],
+                    "data_class": "personal",
+                },
+            },
+        })
+        cfg["tunnels"]["mfg-vpn"]["options"]["runner"] = fake_cp_runner
+        buf = io.StringIO()
+        audit = Audit({}, "mfg", stream=buf)
+        tm = TunnelManager(cfg, audit)
+        await tm.start(start_supervisor=False)
+
+        plug = tm.get("mfg-vpn")
+        assert isinstance(plug, CheckPointPlugin) and plug.state == TunnelState.CONNECTED
+        assert spawned and spawned[0]["stdin"] == b"mfg_secret_pw\n"
+        assert plug.status()["backend"] == "snx-rs"
+        assert plug.status()["gateway"] == "mfgvpn.melonfashion.ru:443"
+        assert plug.status()["dns"] == [f"127.0.0.1:{dns_port}"]
+        assert "mfg_secret_pw" not in (json.dumps(plug.status()) + buf.getvalue())
+
+        # dial() разрешает api.mfg.internal через локальный mock DNS (127.0.0.1:<dns_port>) и шлёт байты в echo_srv!
+        r, w = await tm.dial("mfg-vpn", "api.mfg.internal", echo_port, client="analytics")
+        w.write(b"HELLO-CHECKPOINT")
+        await w.drain()
+        got = await asyncio.wait_for(r.read(100), 3)
+        w.close()
+        tm.release_connection("mfg-vpn")
+        assert got == b"TUNNEL-ECHO:HELLO-CHECKPOINT", got
+        assert "api.mfg.internal" in dns_queries
+
+        # Негативные проверки dns и checkpoint
+        for bad in (
+            {"tunnels": {"c": {"kind": "checkpoint", "allow": ["a:443"]}}},
+            {"tunnels": {"c": {"kind": "checkpoint", "gateway": "v", "backend": "unknown", "allow": ["a:443"]}}},
+            {"tunnels": {"c": {"kind": "checkpoint", "gateway": "v", "dns": ["not-an-ip"], "allow": ["a:443"]}}},
+        ):
+            try:
+                check(bad)
+                raise AssertionError(f"должен был отклонить: {bad}")
+            except ConfigError:
+                pass
+
+        await tm.stop()
+    finally:
+        dns_transport.close()
+        echo_srv.close()
+
+
+def test_checkpoint_and_custom_dns() -> None:
+    asyncio.run(_scenario_checkpoint_and_dns())
+
+
+# 9. Управляемый SSH-туннель (прямой + цепочка `via:` поверх Check Point / VPN) --------------------------------------
+
+async def _scenario_ssh_direct_and_chained() -> None:
+    fake_key = "-----BEGIN OPENSSH PRIVATE KEY-----\nTESTKEYMATERIALSECRET12345\n-----END OPENSSH PRIVATE KEY-----\n"
+    os.environ["NETGW_TEST_SSH_KEY"] = fake_key
+    os.environ["NETGW_TEST_SSH_CREDS"] = json.dumps({
+        "user": "svc-netgw",
+        "passphrase": "ssh-passphrase-secret",
+        "known_hosts": "bastion.mfg.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTHOSTKEY",
+    })
+
+    # Негативные проверки SSH и `via:` (несуществующий родитель, self-reference, цикл a <-> b)
+    for bad in (
+        {"tunnels": {"s": {"kind": "ssh", "key_env": "NETGW_TEST_SSH_KEY", "allow": ["db:5432"]}}},
+        {"tunnels": {"s": {"kind": "ssh", "host": "bastion:22", "allow": ["db:5432"]}}},
+        {"tunnels": {"s": {"kind": "ssh", "host": "bastion:22", "key_env": "NETGW_TEST_SSH_KEY",
+                           "via": "missing", "allow": ["db:5432"]}}},
+        {"tunnels": {"s": {"kind": "ssh", "host": "bastion:22", "key_env": "NETGW_TEST_SSH_KEY",
+                           "via": "s", "allow": ["db:5432"]}}},
+        {"tunnels": {
+            "a": {"kind": "ssh", "host": "h1:22", "key_env": "NETGW_TEST_SSH_KEY", "via": "b", "allow": ["db:5432"]},
+            "b": {"kind": "ssh", "host": "h2:22", "key_env": "NETGW_TEST_SSH_KEY", "via": "a", "allow": ["db:5432"]},
+        }},
+    ):
+        try:
+            check(bad)
+            raise AssertionError(f"должен был отклонить: {bad}")
+        except ConfigError:
+            pass
+
+    # 1) Прямой SSH jump-host с mock SOCKS5 на порту -D + проверка known_hosts / ProxyCommand / 0600 ключа
+    db_srv, db_port, _ = await start_echo_server()
+    socks_srv, socks_port, socks_seen = await _start_mock_socks5(db_port)
+    captured_direct: list[dict[str, Any]] = []
+
+    async def direct_ssh_runner(cmd: list[str], stdin_data: bytes | None, env: dict[str, str] | None) -> _FakeProc:
+        # проверяем, что приватный ключ записан с правами 0600, а known_hosts передан со StrictHostKeyChecking=yes
+        key_idx = cmd.index("-i") + 1
+        key_path = Path(cmd[key_idx])
+        assert key_path.is_file() and (key_path.stat().st_mode & 0o777) == 0o600
+        assert "TESTKEYMATERIALSECRET12345" in key_path.read_text(encoding="utf-8")
+        assert "StrictHostKeyChecking=yes" in cmd
+        assert any(a.startswith("UserKnownHostsFile=") for a in cmd)
+        assert "ProxyCommand=nc -X 5 -x proxy:1080 %h %p" in cmd
+        assert env is not None and env.get("NETGW_SSH_PASSPHRASE") == "ssh-passphrase-secret"
+        assert env.get("SSH_ASKPASS_REQUIRE") == "force"
+        assert "ssh-passphrase-secret" not in " ".join(cmd)
+        assert "TESTKEYMATERIALSECRET12345" not in " ".join(cmd)
+        captured_direct.append({"cmd": list(cmd), "key_path": key_path})
+        return _FakeProc(ready_ok=True)
+
+    direct_cfg = check({
+        "org": "acme",
+        "mode": "enforce",
+        "tunnels": {
+            "jump": {
+                "kind": "ssh",
+                "host": "jump.client.ru:2222",
+                "key_env": "NETGW_TEST_SSH_KEY",
+                "credentials_env": "NETGW_TEST_SSH_CREDS",
+                "allow": ["pg-prod.internal:5432"],
+                "data_class": "commercial",
+                "options": {
+                    "socks_port": socks_port,
+                    "proxy_command": "nc -X 5 -x proxy:1080 %h %p",
+                },
+            },
+        },
+    })
+    direct_cfg["tunnels"]["jump"]["options"]["runner"] = direct_ssh_runner
+    buf = io.StringIO()
+    audit = Audit({}, "acme", stream=buf)
+    tm_direct = TunnelManager(direct_cfg, audit)
+    await tm_direct.start(start_supervisor=False)
+
+    jplug = tm_direct.get("jump")
+    assert isinstance(jplug, SshPlugin) and jplug.state == TunnelState.CONNECTED
+    r, w = await tm_direct.dial("jump", "pg-prod.internal", 5432, client="billing")
+    w.write(b"PG-QUERY")
+    await w.drain()
+    got = await asyncio.wait_for(r.read(100), 3)
+    w.close()
+    tm_direct.release_connection("jump")
+    assert got == b"TUNNEL-ECHO:PG-QUERY", got
+    assert ("pg-prod.internal", 5432) in socks_seen
+    # Секреты не попадают в статус и логи, а временный ключ удаляется при stop()
+    assert "TESTKEYMATERIALSECRET12345" not in (json.dumps(jplug.status()) + buf.getvalue())
+    assert "ssh-passphrase-secret" not in (json.dumps(jplug.status()) + buf.getvalue())
+    key_file_created = captured_direct[0]["key_path"]
+    await tm_direct.stop()
+    assert not key_file_created.exists()
+
+    # 2) Цепочка SSH поверх родительского туннеля (`via: mfg-vpn`) + локальный TCP-проброс `ports:`
+    lifecycle_order: list[str] = []
+    bastion_srv, bastion_port, _ = await start_echo_server()
+
+    class _OrderedParent(TunnelPlugin):
+        kind = "mock-parent"
+
+        async def start(self) -> None:
+            lifecycle_order.append(f"start:{self.name}")
+            self.state = TunnelState.CONNECTED
+
+        async def stop(self) -> None:
+            lifecycle_order.append(f"stop:{self.name}")
+            self.state = TunnelState.STOPPED
+
+        async def dial(self, host: str, port: int, timeout: float = 15.0) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            lifecycle_order.append(f"parent-dial:{host}:{port}")
+            return await asyncio.wait_for(asyncio.open_connection("127.0.0.1", bastion_port), timeout)
+
+    register_plugin("mock-parent", _OrderedParent)
+    try:
+        chained_cmds: list[list[str]] = []
+
+        async def chained_ssh_runner(cmd: list[str], stdin_data: bytes | None, env: dict[str, str] | None) -> _FakeProc:
+            lifecycle_order.append("start:mfg-db")
+            chained_cmds.append(list(cmd))
+            # проверяем, что SSH нацелен на локальный loopback-мост через HostKeyAlias + Hostname=127.0.0.1
+            assert "HostKeyAlias=bastion.mfg.internal" in cmd, cmd
+            assert "Hostname=127.0.0.1" in cmd, cmd
+            return _FakeProc(ready_ok=True)
+
+        # Намеренно объявляем дочерний `mfg-db` РАНЬШЕ родительского `mfg-vpn` в словаре,
+        # чтобы проверить топологический порядок запуска!
+        chained_cfg = check({
+            "org": "mfg",
+            "mode": "enforce",
+            "tunnels": {
+                "mfg-db": {
+                    "kind": "ssh",
+                    "via": "mfg-vpn",
+                    "host": "bastion.mfg.internal:22",
+                    "key_env": "NETGW_TEST_SSH_KEY",
+                    "credentials_env": "NETGW_TEST_SSH_CREDS",
+                    "allow": ["haproxy-internal.mfg.local:5001"],
+                    "data_class": "personal",
+                    "ports": {0: {"target": "haproxy-internal.mfg.local:5001", "bind": "127.0.0.1", "client": "analytics"}},
+                    "options": {"socks_port": socks_port},
+                },
+                "mfg-vpn": {
+                    "kind": "mock-parent",
+                    "allow": ["bastion.mfg.internal:22"],
+                    "data_class": "personal",
+                },
+            },
+        })
+        chained_cfg["tunnels"]["mfg-db"]["options"]["runner"] = chained_ssh_runner
+        tm_chain = TunnelManager(chained_cfg, audit)
+        await tm_chain.start(start_supervisor=False)
+
+        assert lifecycle_order[:2] == ["start:mfg-vpn", "start:mfg-db"], lifecycle_order
+        ssh_plug = tm_chain.get("mfg-db")
+        assert isinstance(ssh_plug, SshPlugin) and ssh_plug.via_bridge_addr is not None
+
+        # Проверяем, что локальный via-мост реально пробрасывает трафик через родительский туннель mfg-vpn -> bastion:22!
+        br, bw = await asyncio.open_connection(*ssh_plug.via_bridge_addr)
+        bw.write(b"SSH-2.0-TEST")
+        await bw.drain()
+        breply = await asyncio.wait_for(br.read(100), 3)
+        bw.close()
+        assert breply.startswith(b"TUNNEL-ECHO:SSH-2.0-TEST"), breply
+        assert "parent-dial:bastion.mfg.internal:22" in lifecycle_order
+
+        # Проверяем локальный TCP-проброс ports: к haproxy-internal.mfg.local:5001
+        fwd_port = tm_chain.bound_ports[("mfg-db", 0)]
+        pr, pw = await asyncio.open_connection("127.0.0.1", fwd_port)
+        pw.write(b"SELECT 42;")
+        await pw.drain()
+        preply = await asyncio.wait_for(pr.read(100), 3)
+        pw.close()
+        assert preply.startswith(b"TUNNEL-ECHO:SELECT 42;"), preply
+        assert ("haproxy-internal.mfg.local", 5001) in socks_seen
+
+        # Проверяем остановку в обратном топологическом порядке
+        await tm_chain.stop()
+        assert lifecycle_order[-1] == "stop:mfg-vpn"
+    finally:
+        unregister_plugin("mock-parent")
+        bastion_srv.close()
+        socks_srv.close()
+        db_srv.close()
+
+
+def test_ssh_direct_and_chained() -> None:
+    asyncio.run(_scenario_ssh_direct_and_chained())
+
+
+# 10. Политики Cedar (`monitor` и `enforce`) на всех подключениях через туннели и SSH ---------------------------------
+
+async def _scenario_cedar_tunnel_enforcement() -> None:
+    # Проверяем, что схема и базовые правила Cedar содержат сущность Tunnel и действие tunnel
+    assert "entity Tunnel" in CEDAR_SCHEMA and "action tunnel appliesTo" in CEDAR_SCHEMA
+    assert 'Action::"tunnel"' in CEDAR_BASE and '@id("gateway.tunnel")' in CEDAR_BASE
+
+    class _MockCedarPolicy:
+        """Детерминированный мок-оценщик Cedar для проверки monitor / enforce без зависимости от cedarpy."""
+
+        def __init__(self, mode: str):
+            self.mode = mode
+            self.calls: list[dict[str, Any]] = []
+
+        def decide_tunnel(self, client: str, tunnel: str, tunnel_kind: str, dest: str,
+                          data_class: str = "public", *, status: str = "active", via: str | None = None,
+                          port_forward: bool = False, untrusted: bool = False) -> CedarDecision:
+            self.calls.append({
+                "client": client, "tunnel": tunnel, "tunnel_kind": tunnel_kind,
+                "dest": dest, "data_class": data_class, "via": via,
+                "port_forward": port_forward, "status": status, "untrusted": untrusted,
+            })
+            if client == "blocked-bot":
+                return CedarDecision(False, ["acme.forbid-blocked-bot"])
+            if port_forward and client == "denied-port-client":
+                return CedarDecision(False, ["acme.forbid-port-forward"])
+            return CedarDecision(True, ["gateway.tunnel"])
+
+    register_plugin("mock", MockTunnelPlugin)
+    up_srv, up_port, _ = await start_echo_server()
+    try:
+        for mode in ("enforce", "monitor"):
+            cfg = check({
+                "org": "mfg",
+                "mode": "enforce",
+                "tunnels": {
+                    "mfg-db": {
+                        "kind": "mock",
+                        "allow": ["haproxy-internal.mfg.local:5001"],
+                        "data_class": "personal",
+                        "ports": {
+                            0: {
+                                "target": "haproxy-internal.mfg.local:5001",
+                                "bind": "127.0.0.1",
+                                "client": "denied-port-client",
+                            },
+                        },
+                        "options": {"backend_port": up_port},
+                    },
+                },
+                "egress": {
+                    "clients": {
+                        "blocks": {
+                            "analytics": {"network": ["vpn:mfg-db/haproxy-internal.mfg.local:5001"]},
+                            "blocked-bot": {"network": ["vpn:mfg-db/haproxy-internal.mfg.local:5001"]},
+                        },
+                    },
+                },
+            })
+            buf = io.StringIO()
+            audit = Audit({}, "mfg", stream=buf)
+            cedar = _MockCedarPolicy(mode)
+            tm = TunnelManager(cfg, audit, cedar_policy=cedar)
+            await tm.start(start_supervisor=False)
+
+            eg = Egress(cfg, audit, Scanner(cfg["dlp"]), tunnels=tm)
+            proxy_srv = await eg.serve("127.0.0.1", 0)
+            pport = int(proxy_srv.sockets[0].getsockname()[1])
+
+            async def do_connect(client: str) -> tuple[str, bytes]:
+                r, w = await asyncio.open_connection("127.0.0.1", pport)
+                target = "vpn:mfg-db/haproxy-internal.mfg.local:5001"
+                w.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth_hdr(client)}\r\n".encode())
+                await w.drain()
+                head = (await r.readuntil(b"\r\n\r\n")).decode()
+                st = head.split("\r\n")[0] + " "
+                if " 200 " in st:
+                    w.write(hello("haproxy-internal.mfg.local"))
+                    await w.drain()
+                    rest = await asyncio.wait_for(r.read(200), 3)
+                else:
+                    rest = await r.read()
+                w.close()
+                return st, rest
+
+            # 1) Разрешённый клиент analytics проходит в обоих режимах
+            st_ok, body_ok = await do_connect("analytics")
+            assert " 200 " in st_ok and body_ok.startswith(b"TUNNEL-ECHO:"), (mode, st_ok, body_ok)
+
+            # 2) Запрещённый Cedar клиент blocked-bot: 403 в enforce, 200 + would_deny в monitor
+            st_blk, body_blk = await do_connect("blocked-bot")
+            if mode == "enforce":
+                assert " 403 " in st_blk and "Cedar" in body_blk.decode(), (st_blk, body_blk)
+            else:
+                assert " 200 " in st_blk and body_blk.startswith(b"TUNNEL-ECHO:"), (st_blk, body_blk)
+
+            # 3) Локальный TCP-проброс ports: (client=denied-port-client)
+            fwd_port = tm.bound_ports[("mfg-db", 0)]
+            pr, pw = await asyncio.open_connection("127.0.0.1", fwd_port)
+            try:
+                pw.write(b"PING-DB")
+                await pw.drain()
+                preply = await asyncio.wait_for(pr.read(100), 3)
+            except (ConnectionResetError, BrokenPipeError):
+                preply = b""
+            pw.close()
+            await asyncio.sleep(0.05)
+
+            if mode == "enforce":
+                assert preply == b"", f"в enforce сокет должен быть закрыт Cedar, получено {preply!r}"
+            else:
+                assert preply.startswith(b"TUNNEL-ECHO:PING-DB"), preply
+
+            # Проверяем события аудита и переданные контексты Cedar
+            events = [json.loads(line) for line in buf.getvalue().splitlines()]
+            expected_dec = "deny" if mode == "enforce" else "would_deny"
+            connect_ev = [
+                e for e in events
+                if e["kind"] == "tunnel" and e.get("client") == "blocked-bot"
+                and e.get("rule") == "cedar" and e.get("decision") == expected_dec
+            ]
+            assert connect_ev and "acme.forbid-blocked-bot" in connect_ev[0].get("rules", []), events
+
+            port_ev = [
+                e for e in events
+                if e["kind"] == "tunnel_port" and e.get("client") == "denied-port-client"
+                and e.get("rule") == "cedar" and e.get("decision") == expected_dec
+            ]
+            assert port_ev and "acme.forbid-port-forward" in port_ev[0].get("rules", []), events
+
+            assert any(c["tunnel"] == "mfg-db" and c["data_class"] == "personal" and c["port_forward"] is True
+                       for c in cedar.calls), cedar.calls
+
+            # В enforce прямой вызов tm.dial() тоже бросает CedarDeniedError
+            if mode == "enforce":
+                try:
+                    await tm.dial("mfg-db", "haproxy-internal.mfg.local", 5001, client="blocked-bot")
+                    raise AssertionError("tm.dial должен бросить CedarDeniedError в enforce")
+                except CedarDeniedError as e:
+                    assert e.tunnel == "mfg-db" and "acme.forbid-blocked-bot" in e.rules
+
+            proxy_srv.close()
+            await tm.stop()
+    finally:
+        unregister_plugin("mock")
+        up_srv.close()
+
+
+def test_cedar_tunnel_enforcement() -> None:
+    asyncio.run(_scenario_cedar_tunnel_enforcement())
+
+
 if __name__ == "__main__":
     test_totp_rfc6238_vectors()
     test_config_and_profiles()
@@ -740,4 +1467,8 @@ if __name__ == "__main__":
     test_mfa_lifecycle()
     test_relay_loopback()
     test_openvpn_mgmt_mfa()
+    test_push_mfa_and_fortinet()
+    test_checkpoint_and_custom_dns()
+    test_ssh_direct_and_chained()
+    test_cedar_tunnel_enforcement()
     print("tunnels: ок")

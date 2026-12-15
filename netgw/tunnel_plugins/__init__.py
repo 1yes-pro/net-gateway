@@ -1,7 +1,7 @@
 """Реестр и загрузчик плагинов туннелей сетевого шлюза.
 
 Поддерживает:
-- встроенные плагины: `wireguard`, `openvpn`, `relay`;
+- встроенные плагины: `wireguard`, `openvpn`, `relay`, `fortinet`, `checkpoint`, `ssh`;
 - регистрацию в рантайме: `register_plugin(kind, cls)`;
 - динамическую загрузку по спецификации `plugin: "pkg.mod:Class"` или `"path/to/adapter.py:Class"`;
 - загрузку каталога сторонних плагинов `load_plugins_dir(directory)` (или `tunnel_plugins_dir` в gateway.yaml /
@@ -17,10 +17,23 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .base import MfaRequiredError, TunnelError, TunnelPlugin, TunnelState, dial_socks5, streams_from_socket
-from .mfa import MfaHandler, generate_totp, parse_duration, verify_totp
+from .base import (
+    CedarDeniedError,
+    MfaRequiredError,
+    TunnelError,
+    TunnelPlugin,
+    TunnelState,
+    dial_socks5,
+    parse_dns_server,
+    resolve_via_dns,
+    streams_from_socket,
+)
+from .checkpoint import CheckPointPlugin
+from .fortinet import FortinetPlugin
+from .mfa import MfaHandler, PushMfaProvider, create_mfa_handler, generate_totp, parse_duration, verify_totp
 from .openvpn import OpenVPNPlugin
 from .relay import RelayAgent, RelayPlugin
+from .ssh import SshPlugin
 from .wireguard import WireGuardPlugin
 
 _REGISTRY: dict[str, type[TunnelPlugin]] = {}
@@ -127,25 +140,36 @@ def get_plugin_class(kind: str | None = None, plugin: str | None = None,
 register_plugin("wireguard", WireGuardPlugin)
 register_plugin("openvpn", OpenVPNPlugin)
 register_plugin("relay", RelayPlugin)
+register_plugin("fortinet", FortinetPlugin)
+register_plugin("checkpoint", CheckPointPlugin)
+register_plugin("ssh", SshPlugin)
 
 __all__ = [
+    "CedarDeniedError",
+    "CheckPointPlugin",
+    "FortinetPlugin",
     "MfaHandler",
     "MfaRequiredError",
     "OpenVPNPlugin",
+    "PushMfaProvider",
     "RelayAgent",
     "RelayPlugin",
+    "SshPlugin",
     "TunnelError",
     "TunnelPlugin",
     "TunnelState",
     "WireGuardPlugin",
+    "create_mfa_handler",
     "dial_socks5",
     "generate_totp",
     "get_plugin_class",
     "list_plugins",
     "load_plugin",
     "load_plugins_dir",
+    "parse_dns_server",
     "parse_duration",
     "register_plugin",
+    "resolve_via_dns",
     "streams_from_socket",
     "unregister_plugin",
     "verify_totp",

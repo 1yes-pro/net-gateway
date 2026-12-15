@@ -120,8 +120,31 @@ def test_monitor() -> None:
     assert events(g)[-1]["decision"] == "would_reroute" and events(g)[-1]["upstream"] == "contour"
 
 
+def test_tunnel_cedar() -> None:
+    from netgw.cedar import Policy as CedarPolicy
+    pol_text = """
+@id("route.personal")
+forbid (principal, action, resource)
+when { context.dataClass == "personal" && !(["contour", "none"].contains(context.model.location)) };
+
+@id("mfg.ssh-only-analytics")
+forbid (principal, action == Action::"tunnel", resource == Tunnel::"mfg-db")
+when { principal != Agent::"analytics" };
+"""
+    c = check({"llm": {"upstreams": UPS}, "cedar": {"mode": "enforce", "policies": pol_text}})
+    pol = CedarPolicy(c["cedar"])
+    d_ok = pol.decide_tunnel("analytics", "mfg-db", "ssh", "haproxy-internal.mfg.local:5001", "personal", via="mfg-vpn")
+    assert d_ok.allow, d_ok
+    d_no = pol.decide_tunnel("other-bot", "mfg-db", "ssh", "haproxy-internal.mfg.local:5001", "personal", via="mfg-vpn")
+    assert not d_no.allow and "mfg.ssh-only-analytics" in d_no.rules, d_no
+    d_susp = pol.decide_tunnel("analytics", "mfg-db", "ssh", "haproxy-internal.mfg.local:5001", "personal",
+                               status="suspended")
+    assert not d_susp.allow and "gateway.suspended" in d_susp.rules, d_susp
+
+
 if __name__ == "__main__":
     test_config()
     test_enforce()
     test_monitor()
-    print("cedar: схема, конфигурация, переадресация, отказ, monitor, черновик, недоверенный вход – ок")
+    test_tunnel_cedar()
+    print("cedar: схема, конфигурация, переадресация, отказ, monitor, черновик, недоверенный вход, туннели – ок")

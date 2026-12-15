@@ -316,12 +316,15 @@ class WireGuardPlugin(TunnelPlugin):
             raise MfaRequiredError(self.name, state=self.mfa.state, challenge_id=pending_id)
         if self.state != TunnelState.CONNECTED:
             raise TunnelError(f"туннель {self.name} не подключён ({self.state.value})")
+        target_host = host
+        if self.dns and (self._socks_host is None or bool(self.options.get("resolve_locally", False))):
+            target_host = await self.resolve_host(host, timeout=min(timeout, 5.0))
         if self._socks_host and self._socks_port:
-            return await dial_socks5(self._socks_host, self._socks_port, host, port, timeout=timeout)
+            return await dial_socks5(self._socks_host, self._socks_port, target_host, port, timeout=timeout)
         # kernel mode: привязываем сокет к интерфейсу, если ОС поддерживает SO_BINDTODEVICE
         if self.mode == "kernel" and hasattr(socket, "SO_BINDTODEVICE"):
             loop = asyncio.get_running_loop()
-            infos = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout)
+            infos = await asyncio.wait_for(loop.getaddrinfo(target_host, port, type=socket.SOCK_STREAM), timeout)
             if not infos:
                 raise TunnelError(f"не удалось разрешить {host} в туннеле {self.name}")
             family, stype, proto, _, sockaddr = infos[0]
@@ -334,7 +337,7 @@ class WireGuardPlugin(TunnelPlugin):
             except Exception:
                 sock.close()
                 raise
-        return await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
+        return await asyncio.wait_for(asyncio.open_connection(target_host, port), timeout)
 
     def status(self) -> dict[str, Any]:
         st = super().status()

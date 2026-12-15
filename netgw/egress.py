@@ -25,7 +25,7 @@ from typing import Any
 from .audit import Audit
 from .config import client_secret, client_token, upstream_hosts
 from .dlp import Scanner
-from .tunnels import MfaRequiredError, TunnelError, match_tunnel_target
+from .tunnels import CedarDeniedError, MfaRequiredError, TunnelError, match_tunnel_target
 
 BLOCKED_NETS = [ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
@@ -247,7 +247,14 @@ class Egress:
             self.conns[client] = self.conns.get(client, 0) + 1
             try:
                 if method.upper() == "CONNECT":
-                    await self.tunnel(reader, writer, client, target, explicit_tunnel=hmap.get("x-netgw-tunnel"))
+                    agent_status = str(hmap.get("x-netgw-agent-status") or "active")[:20]
+                    untrusted = str(hmap.get("x-netgw-untrusted", "0")).lower() in ("1", "true", "yes")
+                    await self.tunnel(
+                        reader, writer, client, target,
+                        explicit_tunnel=hmap.get("x-netgw-tunnel"),
+                        agent_status=agent_status,
+                        untrusted=untrusted,
+                    )
                 else:
                     await self.plain(reader, writer, client, method, target, version, headers)
             finally:
@@ -292,7 +299,8 @@ class Egress:
         return ips[0], decision, d.rule
 
     async def tunnel(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, client: str,
-                     target: str, explicit_tunnel: str | None = None) -> None:
+                     target: str, explicit_tunnel: str | None = None,
+                     agent_status: str = "active", untrusted: bool = False) -> None:
         if target.lower().startswith("vpn:") and "/" in target[4:]:
             explicit_tunnel, target = target[4:].split("/", 1)
             explicit_tunnel = explicit_tunnel.strip().lower()
@@ -328,10 +336,31 @@ class Egress:
                 "mfa_state": plugin.mfa_state if plugin else "none",
                 "data_class": tcfg.get("data_class"),
             }
+            if getattr(self.tunnels, "cedar", None) is not None:
+                proceed, cdec, crules = self.tunnels.evaluate_cedar(
+                    client, tunnel_name, host, port, port_forward=False,
+                    status=agent_status, untrusted=untrusted,
+                )
+                if not proceed:
+                    self.audit.emit("tunnel", client=client, dest=f"{host}:{port}", decision="deny",
+                                    rule="cedar", rules=crules, **tunnel_extra)
+                    why = ", ".join(crules) or "политика Cedar"
+                    await self.reply(writer, 403, f"доступ в туннель {tunnel_name} к {host}:{port} запрещён Cedar ({why})")
+                    return
+                if cdec == "would_deny":
+                    decision, rule = "would_deny", "cedar"
+                    tunnel_extra["rules"] = crules
             try:
-                up_r, up_w = await self.tunnels.dial(tunnel_name, host, port, client=client, timeout=15.0)
+                up_r, up_w = await self.tunnels.dial(
+                    tunnel_name, host, port, client=client, timeout=15.0, check_cedar=False
+                )
                 if plugin:
                     tunnel_extra["mfa_state"] = plugin.mfa_state
+            except CedarDeniedError as e:
+                self.audit.emit("tunnel", client=client, dest=f"{host}:{port}", decision="deny",
+                                rule="cedar", rules=e.rules, **tunnel_extra)
+                await self.reply(writer, 403, str(e))
+                return
             except MfaRequiredError as e:
                 tunnel_extra["mfa_state"] = e.state
                 self.audit.emit("tunnel", client=client, dest=f"{host}:{port}", decision="deny",
@@ -478,6 +507,22 @@ class Egress:
                 "mfa_state": plugin.mfa_state if plugin else "none",
                 "data_class": (tcfg_plain or {}).get("data_class"),
             }
+            if getattr(self.tunnels, "cedar", None) is not None:
+                agent_status = str(hmap.get("x-netgw-agent-status") or "active")[:20]
+                untrusted = str(hmap.get("x-netgw-untrusted", "0")).lower() in ("1", "true", "yes")
+                proceed, cdec, crules = self.tunnels.evaluate_cedar(
+                    client, tunnel_name, host, port, port_forward=False,
+                    status=agent_status, untrusted=untrusted,
+                )
+                if not proceed:
+                    self.audit.emit("http", client=client, dest=dest, method=method, decision="deny",
+                                    rule="cedar", rules=crules, **tunnel_extra)
+                    why = ", ".join(crules) or "политика Cedar"
+                    await self.reply(writer, 403, f"доступ в туннель {tunnel_name} к {dest} запрещён Cedar ({why})")
+                    return
+                if cdec == "would_deny":
+                    decision, rule = "would_deny", "cedar"
+                    tunnel_extra["rules"] = crules
         else:
             ip, decision, rule = await self.admit(client, host, port, "http")
             if ip is None:
@@ -505,7 +550,9 @@ class Egress:
         path = (u.path or "/") + (f"?{u.query}" if u.query else "")
         try:
             if tunnel_name is not None and self.tunnels is not None:
-                up_r, up_w = await self.tunnels.dial(tunnel_name, host, port, client=client, timeout=15.0)
+                up_r, up_w = await self.tunnels.dial(
+                    tunnel_name, host, port, client=client, timeout=15.0, check_cedar=False
+                )
             else:
                 assert ip is not None
                 up_r, up_w = await asyncio.wait_for(asyncio.open_connection(ip, port), 15)

@@ -1,4 +1,4 @@
-"""Универсальный обработчик MFA для любых плагинов туннелей (`totp`, `decision`, `webhook`).
+"""Универсальный обработчик MFA для любых плагинов туннелей (`totp`, `decision`, `webhook`, `push`).
 
 - `totp` – чистая реализация RFC 6238 / RFC 4226 на стандартной библиотеке Python (`hmac` + `hashlib`), без
   зависимостей. Читает Base32-секрет из переменной окружения (`secret_env`) и никогда не логирует ни секрет, ни код.
@@ -6,6 +6,10 @@
   лицам (`deciders`, `route`, `due`), переводит туннель в состояние `pending_mfa`, принимает ответ через
   внутренний эндпоинт `/_tunnels/<name>/mfa` (или опрос `poll_url`), ведёт TTL сессии (`session_ttl`) и
   заранее инициирует переавторизацию за `reauth_before_s` до истечения или при обрыве сессии.
+- `push` (`PushMfaProvider`) – out-of-band push-MFA (например, «Контур.Коннект» на телефоне сотрудника): шлюз
+  отправляет уведомление / «Решение» (`mode: "push_notify"`) ответственному сотруднику с просьбой подтвердить
+  push на телефоне и сразу возвращает управление, чтобы VPN-клиент (`openconnect`) дождался подтверждения в
+  пределах `timeout_s` (по умолчанию 180 с) – вводить OTP обратно в шлюз не требуется.
 - `webhook` – универсальный вызов внешнего MFA-провайдера по HTTP POST с тем же жизненным циклом.
 """
 from __future__ import annotations
@@ -25,9 +29,9 @@ from typing import Any, Awaitable, Callable
 
 from ..audit import Audit
 
-MFA_KINDS = ("totp", "decision", "webhook")
+MFA_KINDS = ("totp", "decision", "webhook", "push")
 TOTP_ALGORITHMS = ("sha1", "sha256", "sha512")
-MFA_MODES = ("code", "push")
+MFA_MODES = ("code", "push", "push_notify")
 DECISION_ROUTES = ("any", "all", "chain")
 DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
 
@@ -157,10 +161,11 @@ class MfaHandler:
         self._http_get = http_get or _default_http_get
         self._clock = clock or time.time
 
-        self.mode: str = str(self.cfg.get("mode", "code"))
+        self.mode: str = str(self.cfg.get("mode") or ("push_notify" if self.kind == "push" else "code"))
         self.session_ttl: float = parse_duration(self.cfg.get("session_ttl"), 28800.0)  # 8 часов
         self.reauth_before_s: float = parse_duration(self.cfg.get("reauth_before_s"), 300.0)
-        self.due_s: float = parse_duration(self.cfg.get("due"), 600.0)
+        self.timeout_s: float = parse_duration(self.cfg.get("timeout_s"), 180.0)
+        self.due_s: float = parse_duration(self.cfg.get("due"), self.timeout_s if self.kind == "push" else 600.0)
 
         self.state: str = "needs_mfa"
         self.session_expires_at: float | None = None
@@ -247,6 +252,9 @@ class MfaHandler:
                 self.audit.emit("tunnel_mfa", tunnel=tunnel_name, mfa_kind="totp", decision="allow",
                                 rule=f"totp:{reason}", session_ttl=int(self.session_ttl))
             return {"status": "authenticated", "kind": "totp", "session_expires_at": self.session_expires_at}
+
+        if self.kind == "push":
+            return await self._request_push(tunnel_name, reason=reason, prompt=prompt)
 
         # не плодим дублирующие запросы, пока активен предыдущий
         if self.pending is not None and now < float(self.pending.get("expires_at", 0)):
@@ -380,6 +388,102 @@ class MfaHandler:
             return await self.submit(tunnel_name, {**data, "approved": False})
         return None
 
+    async def _request_push(self, tunnel_name: str, reason: str = "connect", prompt: str = "") -> dict[str, Any]:
+        """Отправить уведомление об out-of-band push MFA (mode: push_notify) и вернуть управление без ожидания OTP."""
+        now = self.now()
+        if self.pending is not None and now < float(self.pending.get("expires_at", 0)):
+            return {
+                "status": "push_sent",
+                "kind": "push",
+                "mode": self.mode,
+                "out_of_band": True,
+                "timeout_s": self.timeout_s,
+                "challenge_id": self.pending["challenge_id"],
+                "decision_id": self.pending.get("decision_id"),
+                "expires_at": self.pending["expires_at"],
+                "notified": bool(self.pending.get("notified", False)),
+            }
+
+        challenge_id = f"mfa_{secrets.token_hex(12)}"
+        expires_at = now + self.timeout_s
+        callback_path = f"/_tunnels/{tunnel_name}/mfa"
+        prompt_text = (
+            prompt
+            or str(self.cfg.get("prompt") or "").strip()
+            or f"Подтвердите push-уведомление MFA на телефоне для VPN-туннеля «{tunnel_name}» ({reason})."
+        )
+        payload: dict[str, Any] = {
+            "kind": "tunnel_mfa",
+            "org": self.org,
+            "tunnel": tunnel_name,
+            "challenge_id": challenge_id,
+            "mode": self.mode,
+            "reason": reason,
+            "prompt": prompt_text,
+            "deciders": list(self.cfg.get("deciders") or []),
+            "route": str(self.cfg.get("route") or "any"),
+            "timeout_s": int(self.timeout_s),
+            "out_of_band": True,
+            "callback_path": callback_path,
+            "due": self.cfg.get("due") or f"{int(self.timeout_s)}s",
+        }
+        url = str(self.cfg.get("decision_url") or self.cfg.get("webhook_url") or "")
+        decision_id = None
+        notified = False
+        if url:
+            status_code, resp = await self._http_post(url, payload, self._auth_headers(), 15.0)
+            if status_code >= 400:
+                raise RuntimeError(f"MFA push ({self.kind}) вернул HTTP {status_code}")
+            decision_id = resp.get("decision_id") or resp.get("id")
+            notified = True
+
+        self.pending = {
+            "challenge_id": challenge_id,
+            "decision_id": decision_id,
+            "requested_at": now,
+            "expires_at": expires_at,
+            "reason": reason,
+            "out_of_band": True,
+            "notified": notified,
+        }
+        if not self.is_authenticated():
+            self.state = "pending_mfa"
+        if self.audit:
+            self.audit.emit("tunnel_mfa", tunnel=tunnel_name, mfa_kind="push", decision="alert",
+                            rule=f"push_notify:{reason}", challenge_id=challenge_id,
+                            decision_id=decision_id, timeout_s=int(self.timeout_s))
+        return {
+            "status": "push_sent",
+            "kind": "push",
+            "mode": self.mode,
+            "out_of_band": True,
+            "timeout_s": self.timeout_s,
+            "challenge_id": challenge_id,
+            "decision_id": decision_id,
+            "expires_at": expires_at,
+            "notified": notified,
+            "callback_path": callback_path,
+        }
+
+    def mark_approved(self, tunnel_name: str, decider: str | None = None, reason: str = "push-approved") -> dict[str, Any]:
+        """Зафиксировать успешное out-of-band подтверждение push MFA (когда VPN-клиент установил сессию)."""
+        now = self.now()
+        self.state = "authenticated"
+        self.last_auth_at = now
+        if decider:
+            self.last_decider = decider
+        self.session_expires_at = now + self.session_ttl
+        self.pending = None
+        self._secret_credential = None
+        if self.audit:
+            self.audit.emit("tunnel_mfa", tunnel=tunnel_name, mfa_kind=self.kind, decision="allow",
+                            rule=reason, decider=self.last_decider, session_ttl=int(self.session_ttl))
+        return {
+            "status": "authenticated",
+            "kind": self.kind,
+            "session_expires_at": self.session_expires_at,
+        }
+
     def status(self) -> dict[str, Any]:
         """Безопасный снимок состояния MFA (ни секрет, ни код сюда никогда не попадают)."""
         # обновим состояние при истечении TTL
@@ -395,6 +499,9 @@ class MfaHandler:
             "session_expires_at": self.session_expires_at,
             "last_auth_at": self.last_auth_at,
         }
+        if self.kind == "push":
+            out["timeout_s"] = int(self.timeout_s)
+            out["out_of_band"] = True
         if self.last_decider:
             out["last_decider"] = self.last_decider
         if self.pending is not None:
@@ -406,3 +513,36 @@ class MfaHandler:
                 "reason": self.pending.get("reason"),
             }
         return out
+
+
+class PushMfaProvider(MfaHandler):
+    """Провайдер out-of-band push MFA (`kind: push`, например «Контур.Коннект»).
+
+    При подключении или переподключении отправляет уведомление / «Решение» (`mode: "push_notify"`)
+    ответственному сотруднику с просьбой нажать «Одобрить» на телефоне, и возвращает управление без
+    ожидания OTP-кода, чтобы VPN-клиент (`openconnect`) дождался подтверждения за `timeout_s` (по умолчанию 180 с).
+    """
+
+    def __init__(self, cfg: dict[str, Any], org: str = "", audit: Audit | None = None,
+                 http_post: HttpSender | None = None,
+                 http_get: Callable[[str, dict[str, str], float], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
+                 clock: Callable[[], float] | None = None):
+        merged = {"kind": "push", "mode": "push_notify", **cfg}
+        merged["kind"] = "push"
+        merged.setdefault("mode", "push_notify")
+        super().__init__(merged, org=org, audit=audit, http_post=http_post, http_get=http_get, clock=clock)
+
+    async def notify(self, tunnel_name: str, reason: str = "reconnect", prompt: str = "") -> dict[str, Any]:
+        """Уведомить ответственного сотрудника о push-запросе и вернуть управление VPN-клиенту."""
+        return await self.request(tunnel_name, reason=reason, prompt=prompt)
+
+
+def create_mfa_handler(cfg: dict[str, Any], org: str = "", audit: Audit | None = None,
+                       http_post: HttpSender | None = None,
+                       http_get: Callable[[str, dict[str, str], float], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
+                       clock: Callable[[], float] | None = None) -> MfaHandler:
+    """Создать подходящий обработчик MFA (`PushMfaProvider` для `kind: push`, иначе `MfaHandler`)."""
+    kind = str(cfg.get("kind") or "").strip().lower()
+    if kind == "push":
+        return PushMfaProvider(cfg, org=org, audit=audit, http_post=http_post, http_get=http_get, clock=clock)
+    return MfaHandler(cfg, org=org, audit=audit, http_post=http_post, http_get=http_get, clock=clock)

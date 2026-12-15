@@ -1,4 +1,4 @@
-"""Правила Cedar для запросов к моделям (Agentic Enterprise, spec/policy).
+"""Правила Cedar для запросов к моделям и подключений через туннели / SSH (Agentic Enterprise, spec/policy).
 
 Необязательная часть шлюза: включается секцией `cedar` конфигурации и требует пакет `cedarpy` (в образе шлюза он
 есть; без секции `cedar` шлюз работает на стандартной библиотеке, как раньше). Движок детерминированный: на одни и те
@@ -10,9 +10,14 @@
 - context – как у операций в spec/policy: dataClass (класс запроса шлюза), model.location и model.name, untrusted
   (X-Netgw-Untrusted; неизвестно – true), agent со статусом (X-Netgw-Agent-Status; неизвестно – active).
 
-Правила: базовые (`infer` разрешён, если его не запрещают; черновик агента – только обычные данные; приостановленный –
-ничего) + правила компании из `cedar.policies` / `cedar.file`. Запрет всегда сильнее разрешения: маршрут по классам
-компания пишет запретами `forbid … when { context.dataClass == "personal" && … }`.
+Подключение через туннель (VPN / SSH / Relay) – действие `tunnel`:
+- principal – клиент шлюза: `Agent::"<клиент>"` (или `Agent::"port:<порт>"` для локального TCP-проброса);
+- resource – туннель: `Tunnel::"<имя туннеля>"` с `kind` и `dataClass`;
+- context – `tunnel`, `tunnelKind`, `dest` (`host:port`), `dataClass`, `via` (если цепочка), `portForward`,
+  `untrusted`, `agent`.
+
+Правила: базовые (`infer` и `tunnel` разрешены, если их не запрещают; черновик агента – только обычные данные;
+приостановленный – ничего) + правила компании из `cedar.policies` / `cedar.file`. Запрет всегда сильнее разрешения.
 """
 from __future__ import annotations
 
@@ -42,6 +47,11 @@ entity Operation in [Domain] {
 entity Model {
   location: String,
 };
+// Туннель шлюза во внутреннюю сеть (wireguard, openvpn, fortinet, checkpoint, ssh, relay).
+entity Tunnel {
+  kind: String,
+  dataClass: String,
+};
 type RequestContext = {
   dataClass: String,
   model: {
@@ -56,6 +66,24 @@ type RequestContext = {
   agent: Agent,
   subject?: User,
 };
+type TunnelContext = {
+  tunnel: String,
+  tunnelKind: String,
+  dest: String,
+  dataClass: String,
+  via?: String,
+  portForward: Bool,
+  untrusted: Bool,
+  agent: Agent,
+  model: {
+    location: String,
+    name?: String,
+  },
+  channel: {
+    external: Bool,
+    name?: String,
+  },
+};
 action read, createDraft, command, send appliesTo {
   principal: [User, Agent],
   resource: [Operation],
@@ -67,13 +95,23 @@ action infer appliesTo {
   resource: [Model],
   context: RequestContext,
 };
+// Подключиться к внутренней системе через туннель (CONNECT vpn:... или TCP-проброс ports:).
+action tunnel appliesTo {
+  principal: [User, Agent],
+  resource: [Tunnel],
+  context: TunnelContext,
+};
 """
 
-BASE = """// Базовые правила шлюза для запросов к моделям.
+BASE = """// Базовые правила шлюза для запросов к моделям и туннелям.
 
 // Модели доступны, если их не запрещает правило компании (маршрут по классам – запретами).
 @id("gateway.infer")
 permit (principal, action == Action::"infer", resource is Model);
+
+// Туннели (VPN / SSH / Relay) доступны, если их не запрещает правило компании.
+@id("gateway.tunnel")
+permit (principal, action == Action::"tunnel", resource is Tunnel);
 
 // Приостановленный или выведенный агент – ничего.
 @id("gateway.suspended")
@@ -165,6 +203,64 @@ class Policy:
                "agent": {"__entity": {"type": "Agent", "id": agent}}}
         req = {"principal": f'Agent::"{agent}"', "action": 'Action::"infer"', "resource": f'Model::"{upstream}"',
                "context": ctx}
+        r = ced.is_authorized(req, self.text, ents, SCHEMA)
+        allow = str(r.decision).endswith("Allow")
+        return CedarDecision(allow, [self.names.get(x, x) for x in r.diagnostics.reasons])
+
+    def decide_tunnel(
+        self,
+        client: str,
+        tunnel: str,
+        tunnel_kind: str,
+        dest: str,
+        data_class: str = "public",
+        *,
+        status: str = "active",
+        via: str | None = None,
+        port_forward: bool = False,
+        untrusted: bool = False,
+    ) -> CedarDecision:
+        """Проверить политику Cedar для подключения через туннель (действие `Action::"tunnel"`)."""
+        ced = engine()
+        agent = (client or "-").split("#")[0] or "-"
+        dc = data_class or "public"
+        ents = [
+            {"uid": {"type": "User", "id": "-"}, "attrs": {}, "parents": []},
+            {
+                "uid": {"type": "Agent", "id": agent},
+                "attrs": {
+                    "kind": "agent",
+                    "location": "cloud",
+                    "status": status,
+                    "sponsor": {"__entity": {"type": "User", "id": "-"}},
+                },
+                "parents": [],
+            },
+            {
+                "uid": {"type": "Tunnel", "id": tunnel},
+                "attrs": {"kind": tunnel_kind, "dataClass": dc},
+                "parents": [],
+            },
+        ]
+        ctx: dict[str, Any] = {
+            "tunnel": tunnel,
+            "tunnelKind": tunnel_kind,
+            "dest": dest,
+            "dataClass": dc,
+            "portForward": bool(port_forward),
+            "untrusted": bool(untrusted),
+            "agent": {"__entity": {"type": "Agent", "id": agent}},
+            "model": {"location": "none"},
+            "channel": {"external": False},
+        }
+        if via:
+            ctx["via"] = via
+        req = {
+            "principal": f'Agent::"{agent}"',
+            "action": 'Action::"tunnel"',
+            "resource": f'Tunnel::"{tunnel}"',
+            "context": ctx,
+        }
         r = ced.is_authorized(req, self.text, ents, SCHEMA)
         allow = str(r.decision).endswith("Allow")
         return CedarDecision(allow, [self.names.get(x, x) for x in r.diagnostics.reasons])

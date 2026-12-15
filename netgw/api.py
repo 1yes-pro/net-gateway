@@ -41,10 +41,14 @@ class Api:
             self.tunnels.policy_summary()
             if self.tunnels is not None
             else {
-                n: {"kind": t.get("kind"), "mode": t.get("mode"), "allow": t.get("allow", []),
+                n: {
+                    "kind": t.get("kind"), "mode": t.get("mode"), "allow": t.get("allow", []),
                     "data_class": t.get("data_class"),
                     "ports": {str(lp): ps["target"] for lp, ps in (t.get("ports") or {}).items()},
-                    "mfa": {"kind": t["mfa"]["kind"], "mode": t["mfa"]["mode"]} if t.get("mfa") else None}
+                    "mfa": {"kind": t["mfa"]["kind"], "mode": t["mfa"]["mode"]} if t.get("mfa") else None,
+                    **({"dns": list(t["dns"])} if t.get("dns") else {}),
+                    **({"via": t["via"]} if t.get("via") else {}),
+                }
                 for n, t in (self.cfg.get("tunnels") or {}).items()
             }
         )

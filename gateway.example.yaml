@@ -73,9 +73,9 @@ routing:
     salary: [оклад, премия, начислено, ФОТ]
     commercial: [маржа, себестоимость]
 
-# правила Cedar для запросов к моделям (необязательно; Agentic Enterprise spec/policy, действие infer)
+# правила Cedar для запросов к моделям (`Action::"infer"`) и подключений через туннели / SSH (`Action::"tunnel"`)
 # cedar:
-#   mode: monitor             # monitor – would_deny / would_reroute; enforce – переадресация и отказ
+#   mode: monitor             # monitor – would_deny / would_reroute; enforce – переадресация и отказ (403 / закрытие сокета)
 #   file: policy.cedar        # путь рядом с этой конфигурацией или policies: "<текст правил>"
 
 llm:
@@ -100,31 +100,54 @@ audit:
   webhook: https://siem.acme.ru/ingest/netgw   # NDJSON пачками; токен – NETGW_AUDIT_TOKEN
   syslog: tcp://siem.acme.ru:6514              # RFC 5424 (tcp:// или udp://)
 
-# туннели во внутренние сети заказчика: плагины wireguard | openvpn | relay или plugin: "pkg.mod:Class" (docs/tunnels.md)
-# Секреты профилей, паролей и TOTP – только в окружении шлюза (*_env). Блоки объявляют доступ через network: [vpn:<имя>/<хост>:<порт>].
+# туннели во внутренние сети заказчика: плагины wireguard | openvpn | fortinet | checkpoint | ssh | relay
+# или plugin: "pkg.mod:Class" (docs/tunnels.md).
+# Секреты профилей, SSH-ключей, паролей и TOTP – только в окружении шлюза (*_env). Блоки объявляют доступ через
+# network: [vpn:<имя>/<хост>:<порт>]. Каждый CONNECT и TCP-проброс `ports:` проверяется allow, аудитом и Cedar.
 # tunnel_plugins_dir: /etc/netgw/plugins
 # tunnels:
 #   office:
-#     kind: wireguard                      # wireguard | openvpn | relay
+#     kind: wireguard                      # wireguard | openvpn | fortinet | checkpoint | ssh | relay
 #     mode: userspace                      # userspace (без привилегий) | kernel (wg-quick)
 #     profile_env: NETGW_TUNNEL_OFFICE     # профиль – секрет шлюза, вводит ИТ заказчика
 #     allow: [1c.corp.local:443, sql.corp.local:1433, 10.20.0.0/16:443]
 #     data_class: internal                 # повышает класс сессии клиента для маршрута и Cedar
 #     ports: {15433: "sql.corp.local:1433"}   # TCP через порт шлюза (БД, 1С, Redis)
-#   client-mfa:
-#     kind: openvpn
-#     profile_env: NETGW_TUNNEL_CLIENT_OVPN
-#     credentials_env: NETGW_TUNNEL_CLIENT_CREDS
+#   forti-push:                            # Fortinet SSL VPN (openconnect) + out-of-band push MFA (Контур.Коннект)
+#     kind: fortinet
+#     mode: userspace                      # userspace (--script-tun) | tun
+#     gateways: [vpn1.client.ru:443, vpn2.client.ru:443]
+#     credentials_env: NETGW_FORTI_CREDS   # user\npassword в Secret
+#     dns: ["10.50.0.10"]
 #     allow: [erp.client.local:443]
 #     data_class: personal
-#     mfa:                                 # totp (RFC 6238) | decision (1Yes «Решения») | webhook
-#       kind: decision
-#       mode: code                         # code | push
+#     mfa:
+#       kind: push                         # out-of-band push: уведомляет сотрудника, openconnect ждёт до timeout_s
+#       mode: push_notify
 #       decision_url: https://cloud.1yes.pro/api/v1/decisions
-#       deciders: [mikhail@acme.ru]
-#       due: 10m
+#       token_env: NETGW_DECISION_TOKEN
+#       deciders: [admin@client.ru]
+#       prompt: "Подтвердите push в Контур.Коннект для VPN-туннеля forti-push"
+#       timeout_s: 180
 #       session_ttl: 8h
-#       reauth_before_s: 5m
+#   mfg-vpn:                               # Check Point SSL VPN (SNX) + per-tunnel внутренний DNS
+#     kind: checkpoint
+#     gateway: mfgvpn.melonfashion.ru
+#     backend: snx-rs                      # snx-rs | snx | custom
+#     credentials_env: NETGW_MFG_CREDS
+#     dns: ["10.10.10.10"]
+#     allow: [bastion.mfg.internal:22, api.mfg.internal:443]
+#     data_class: personal
+#   mfg-db:                                # Управляемый SSH-бастион поверх Check Point VPN (агенты не видят ключи и TCP/22)
+#     kind: ssh
+#     via: mfg-vpn                         # цепочка через туннель mfg-vpn
+#     host: bastion.mfg.internal:22
+#     user: svc-netgw
+#     key_env: NETGW_MFG_SSH_KEY
+#     known_hosts_env: NETGW_MFG_KNOWN_HOSTS
+#     allow: [haproxy-internal.mfg.local:5001]
+#     data_class: personal
+#     ports: {5432: "haproxy-internal.mfg.local:5001"}
 #   edge-relay:                            # zero-inbound: edge-коннектор внутри сети заказчика сам подключается к шлюзу
 #     kind: relay
 #     token_env: NETGW_RELAY_EDGE
