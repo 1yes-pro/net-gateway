@@ -30,9 +30,21 @@ def load(path: str | os.PathLike[str]) -> dict[str, Any]:
         import yaml   # есть в образе LiteLLM; для JSON-конфигурации не нужен
         raw = yaml.safe_load(text)
     raw = raw or {}
+    base_dir = Path(path).resolve().parent
     ced = raw.get("cedar") if isinstance(raw, dict) else None
     if isinstance(ced, dict) and ced.get("file") and not Path(str(ced["file"])).is_absolute():
-        raw["cedar"] = {**ced, "file": str(Path(path).resolve().parent / str(ced["file"]))}
+        raw["cedar"] = {**ced, "file": str(base_dir / str(ced["file"]))}
+    if isinstance(raw, dict) and raw.get("tunnel_plugins_dir"):
+        pdir = Path(str(raw["tunnel_plugins_dir"]))
+        if not pdir.is_absolute():
+            raw["tunnel_plugins_dir"] = str(base_dir / pdir)
+    if isinstance(raw, dict) and isinstance(raw.get("tunnels"), dict):
+        tuns = {}
+        for k, v in raw["tunnels"].items():
+            if isinstance(v, dict) and v.get("plugins_dir") and not Path(str(v["plugins_dir"])).is_absolute():
+                v = {**v, "plugins_dir": str(base_dir / str(v["plugins_dir"]))}
+            tuns[k] = v
+        raw["tunnels"] = tuns
     return check(raw)
 
 
@@ -75,16 +87,36 @@ def check(c: dict[str, Any]) -> dict[str, Any]:
         except ValueError:
             raise ConfigError(f"egress.internal_allow: {n} – сеть CIDR") from None
     e["internal_allow"] = nets
+    from .tunnels import check_tunnels, is_vpn_ref, parse_vpn_ref, pattern_is_subset
+    c["tunnels"] = check_tunnels(c.get("tunnels"), e["ports"], global_plugins_dir=c.get("tunnel_plugins_dir"))
     cl = dict(e.get("clients") or {})
     cl.setdefault("auth", "token")
     if cl["auth"] not in ("token", "none"):
         raise ConfigError("egress.clients.auth – token (у каждого клиента свой токен) или none")
     blocks = {}
+    dports = set(e["ports"])
     for name, b in (cl.get("blocks") or {}).items():
         if not NAME.match(str(name)):
             raise ConfigError(f"egress.clients.blocks: {name} – имя латиницей")
         b = dict(b or {})
-        b["allow"] = [host_pattern(h, f"egress.clients.blocks.{name}.allow") for h in b.get("allow") or []]
+        raw_entries = list(b.get("allow") or []) + list(b.get("network") or [])
+        plain_allow: list[str] = []
+        vpn_allow: list[dict[str, str]] = []
+        for entry in raw_entries:
+            where = f"egress.clients.blocks.{name}.network" if entry in (b.get("network") or []) else f"egress.clients.blocks.{name}.allow"
+            if is_vpn_ref(entry):
+                tname, target = parse_vpn_ref(entry, where)
+                if tname not in c["tunnels"]:
+                    raise ConfigError(f"{where}: туннель '{tname}' не описан в секции tunnels")
+                if not pattern_is_subset(target, c["tunnels"][tname]["allow"], dports):
+                    raise ConfigError(
+                        f"{where}: {entry} выходит за пределы tunnels.{tname}.allow – блок может только сужать список туннеля"
+                    )
+                vpn_allow.append({"tunnel": tname, "target": target})
+            else:
+                plain_allow.append(host_pattern(entry, where))
+        b["allow"] = plain_allow
+        b["vpn"] = vpn_allow
         blocks[str(name)] = b
     cl["blocks"] = blocks
     e["clients"] = cl

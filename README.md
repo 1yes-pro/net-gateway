@@ -22,7 +22,8 @@
 </picture>
 
 Порты пода: `3128` – прокси выхода, `8080` – вход к LiteLLM (только пути запросов к моделям), `8081` – служебный
-(`/healthz`, `/metrics`, `/v1/policy`, `/v1/scan` – проверка вызовов коннекторов). Схема – `scripts/draw-diagram.py`.
+(`/healthz`, `/metrics`, `/v1/policy`, `/v1/scan` – проверка вызовов коннекторов, `/_tunnels` – статус туннелей и MFA).
+Схема – `scripts/draw-diagram.py`.
 
 Один образ: подписанный образ LiteLLM по отпечатку и пакет `netgw` (только стандартная библиотека Python, без
 зависимостей). Два контейнера в одном поде:
@@ -145,6 +146,23 @@ when { context.untrusted && context.dataClass == "salary" };
 Пакет `cedarpy` (Apache-2.0) в образе шлюза закреплён по sha256 (`VENDOR`); без секции `cedar` шлюз работает на
 стандартной библиотеке Python, как раньше.
 
+### Туннели во внутренние сети (VPN, MFA и Relay)
+
+Доступ агентов к внутренним системам заказчика (1С, БД, внутренний API) настраивается в секции `tunnels:` через
+подключаемые плагины (`TunnelPlugin`) – без ВМ и без передачи ключей VPN агентам:
+
+- **Встроенные плагины:** `wireguard` (`userspace` без привилегий и `kernel`), `openvpn` (с поддержкой
+  `--management` и challenge-response MFA) и `relay` (исходящий edge-коннектор для заказчиков без входящего VPN).
+- **Сторонние плагины:** любой корпоративный VPN/MFA-клиент подключается через `plugin: "pkg.mod:Class"` или
+  каталог `tunnel_plugins_dir`.
+- **MFA на любом туннеле:** `totp` (RFC 6238 на stdlib), `decision` (интерактивное подтверждение / ввод кода через
+  1Yes «Решения» и `/_tunnels/<имя>/mfa` с `session_ttl` и проактивным продлением) и `webhook`.
+- **Строгие границы и аудит:** блоки запрашивают доступ через `vpn:<туннель>/<хост>:<порт>` (только сужая `allow`
+  туннеля), TCP-протоколы идут через `ports:`, а обращение в туннель автоматически повышает `data_class` сессии
+  для маршрутизации и Cedar.
+
+Подробная документация, контрольный API и готовые примеры – в [docs/tunnels.md](docs/tunnels.md).
+
 ### Режимы
 
 `monitor` – ничего не запрещается, всё записывается как `would_deny` / `would_mask`. `enforce` – запрещается.
@@ -197,10 +215,11 @@ when { context.untrusted && context.dataClass == "salary" };
 которая закрывает агентам прямой выход. **На одной машине** – `docker compose up` ([docker-compose.yaml](docker-compose.yaml)).
 
 ```
-python -m netgw check                 # проверить gateway.yaml
+python -m netgw check                 # проверить gateway.yaml (включая tunnels и vpn:)
 python -m netgw render                # конфигурация LiteLLM, которую соберёт шлюз
 echo "текст" | python -m netgw scan   # что найдёт DLP
 python -m netgw token triage          # токен клиента прокси
+python -m netgw relay-agent gw:9443 edge --tls   # исходящий edge-коннектор (kind: relay)
 ```
 
 Агенту или приложению:
@@ -225,9 +244,6 @@ Guardrail проверяется без LiteLLM. Правила Cedar – `tests
 пропускаются). Живая проверка в Kubernetes с LiteLLM 1.111.0 описана в журнале изменений.
 
 ## Чего пока нет
-
-- **Туннели во внутренние сети заказчика** (VPN в поде шлюза, TCP через порт шлюза, адреса из `network:` блоков) –
-  архитектура описана в [docs/tunnels.md](docs/tunnels.md), реализации пока нет.
 
 - **Расшифровка HTTPS вне моделей (TLS-инспекция с корпоративным УЦ).** Сейчас содержимое проверяется в запросах к
   моделям, в открытом HTTP и в вызовах коннекторов через API шлюза. В туннелях к разрешённым адресам проверяются

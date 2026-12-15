@@ -100,11 +100,34 @@ audit:
   webhook: https://siem.acme.ru/ingest/netgw   # NDJSON пачками; токен – NETGW_AUDIT_TOKEN
   syslog: tcp://siem.acme.ru:6514              # RFC 5424 (tcp:// или udp://)
 
-# туннели во внутренние сети заказчика – АРХИТЕКТУРА, шлюз пока не читает (docs/tunnels.md)
+# туннели во внутренние сети заказчика: плагины wireguard | openvpn | relay или plugin: "pkg.mod:Class" (docs/tunnels.md)
+# Секреты профилей, паролей и TOTP – только в окружении шлюза (*_env). Блоки объявляют доступ через network: [vpn:<имя>/<хост>:<порт>].
+# tunnel_plugins_dir: /etc/netgw/plugins
 # tunnels:
 #   office:
-#     kind: wireguard                      # wireguard | openvpn
+#     kind: wireguard                      # wireguard | openvpn | relay
+#     mode: userspace                      # userspace (без привилегий) | kernel (wg-quick)
 #     profile_env: NETGW_TUNNEL_OFFICE     # профиль – секрет шлюза, вводит ИТ заказчика
-#     allow: [1c.corp.local:443, sql.corp.local:1433]
+#     allow: [1c.corp.local:443, sql.corp.local:1433, 10.20.0.0/16:443]
+#     data_class: internal                 # повышает класс сессии клиента для маршрута и Cedar
+#     ports: {15433: "sql.corp.local:1433"}   # TCP через порт шлюза (БД, 1С, Redis)
+#   client-mfa:
+#     kind: openvpn
+#     profile_env: NETGW_TUNNEL_CLIENT_OVPN
+#     credentials_env: NETGW_TUNNEL_CLIENT_CREDS
+#     allow: [erp.client.local:443]
+#     data_class: personal
+#     mfa:                                 # totp (RFC 6238) | decision (1Yes «Решения») | webhook
+#       kind: decision
+#       mode: code                         # code | push
+#       decision_url: https://cloud.1yes.pro/api/v1/decisions
+#       deciders: [mikhail@acme.ru]
+#       due: 10m
+#       session_ttl: 8h
+#       reauth_before_s: 5m
+#   edge-relay:                            # zero-inbound: edge-коннектор внутри сети заказчика сам подключается к шлюзу
+#     kind: relay
+#     token_env: NETGW_RELAY_EDGE
+#     allow: [10.99.0.5:8443]
 #     data_class: internal
-#     ports: {15433: "sql.corp.local:1433"}   # TCP через порт шлюза
+#     options: {listen: "0.0.0.0:9443"}

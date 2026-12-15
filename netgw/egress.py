@@ -25,6 +25,7 @@ from typing import Any
 from .audit import Audit
 from .config import client_secret, client_token, upstream_hosts
 from .dlp import Scanner
+from .tunnels import MfaRequiredError, TunnelError, match_tunnel_target
 
 BLOCKED_NETS = [ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
@@ -69,8 +70,9 @@ class Policy:
         self.non_tls = bool(e["allow_non_tls"])
         self.limits = e["limits"]
         self.secret = client_secret()
+        self.tunnels_cfg = cfg.get("tunnels") or {}
         # LiteLLM того же пода ходит к провайдерам моделей через этот же прокси – только к ним
-        self.blocks = {**self.blocks, "llm": {"allow": upstream_hosts(cfg), **self.blocks.get("llm", {})}}
+        self.blocks = {**self.blocks, "llm": {"allow": upstream_hosts(cfg), "vpn": [], **self.blocks.get("llm", {})}}
 
     def client(self, header: str | None) -> str | None:
         """Имя клиента по Proxy-Authorization; None – не прошёл проверку."""
@@ -100,6 +102,33 @@ class Policy:
         if ":" not in hit[1] and port not in self.ports:
             return Decision(False, f"port:{port}")
         return Decision(True, f"{hit[0]}:{hit[1]}")
+
+    def check_tunnel(self, client: str, host: str, port: int,
+                     explicit_tunnel: str | None = None) -> tuple[str, str] | None:
+        """Проверить, должен ли `(client, host, port)` идти через VPN-туннель по правилам блока.
+
+        Возвращает `(tunnel_name, rule)` или `None`. Запрет в `egress.deny` сильнее любого туннельного правила.
+        """
+        host = host.lower().rstrip(".")
+        for p in self.deny:
+            if match_host(p, host, port):
+                return None
+        vpn_rules = self.blocks.get(client, {}).get("vpn") or []
+        if not vpn_rules:
+            return None
+        for entry in vpn_rules:
+            tname = entry["tunnel"]
+            if explicit_tunnel and tname != explicit_tunnel:
+                continue
+            if not match_tunnel_target(entry["target"], host, port, self.ports):
+                continue
+            tcfg = self.tunnels_cfg.get(tname)
+            if not tcfg:
+                continue
+            # двойная проверка: цель обязана входить в allow самого туннеля
+            if any(match_tunnel_target(pat, host, port, self.ports) for pat in tcfg.get("allow") or []):
+                return tname, f"vpn:{tname}:{entry['target']}"
+        return None
 
     def ip_ok(self, ip: str) -> bool:
         a = ipaddress.ip_address(ip)
@@ -141,12 +170,14 @@ def sni_of(data: bytes) -> str | None | bool:
 
 
 class Egress:
-    def __init__(self, cfg: dict[str, Any], audit: Audit, scanner: Scanner | None = None, resolver: Any = None):
+    def __init__(self, cfg: dict[str, Any], audit: Audit, scanner: Scanner | None = None, resolver: Any = None,
+                 tunnels: Any = None):
         self.cfg = cfg
         self.policy = Policy(cfg)
         self.audit = audit
         self.scanner = scanner or Scanner(cfg["dlp"])
         self.resolver = resolver   # для проверок: async (host, port) -> [ip]
+        self.tunnels = tunnels     # TunnelManager (опционально)
         self.conns: dict[str, int] = {}
         self.uploads: dict[tuple[str, str], list[tuple[float, int]]] = {}
 
@@ -216,7 +247,7 @@ class Egress:
             self.conns[client] = self.conns.get(client, 0) + 1
             try:
                 if method.upper() == "CONNECT":
-                    await self.tunnel(reader, writer, client, target)
+                    await self.tunnel(reader, writer, client, target, explicit_tunnel=hmap.get("x-netgw-tunnel"))
                 else:
                     await self.plain(reader, writer, client, method, target, version, headers)
             finally:
@@ -237,8 +268,8 @@ class Egress:
 
     async def reply(self, w: asyncio.StreamWriter, code: int, text: str, extra: str = "") -> None:
         reason = {200: "OK", 403: "Forbidden", 407: "Proxy Authentication Required", 411: "Length Required",
-                  413: "Payload Too Large", 429: "Too Many Requests", 502: "Bad Gateway", 400: "Bad Request",
-                  504: "Gateway Timeout"}.get(code, "Error")
+                  413: "Payload Too Large", 429: "Too Many Requests", 502: "Bad Gateway", 503: "Service Unavailable",
+                  400: "Bad Request", 504: "Gateway Timeout"}.get(code, "Error")
         body = (f"netgw: {text}\n").encode()
         w.write(f"HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {len(body)}"
                 f"\r\nX-Netgw-Decision: {'deny' if code in (403, 407) else 'error'}\r\n{extra}Connection: close\r\n\r\n"
@@ -261,7 +292,10 @@ class Egress:
         return ips[0], decision, d.rule
 
     async def tunnel(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, client: str,
-                     target: str) -> None:
+                     target: str, explicit_tunnel: str | None = None) -> None:
+        if target.lower().startswith("vpn:") and "/" in target[4:]:
+            explicit_tunnel, target = target[4:].split("/", 1)
+            explicit_tunnel = explicit_tunnel.strip().lower()
         host, _, ps = target.rpartition(":")
         host = host.strip("[]").lower()
         if not host or not ps.isdigit():
@@ -269,75 +303,125 @@ class Egress:
             return
         port = int(ps)
         t0 = time.time()
-        ip, decision, rule = await self.admit(client, host, port, "tunnel")
-        if ip is None:
-            self.audit.emit("tunnel", client=client, dest=f"{host}:{port}", decision=decision, rule=rule)
-            await self.reply(writer, 403 if decision == "deny" else 502,
-                             f"выход на {host}:{port} закрыт ({rule}) – адрес добавляет служба безопасности в список "
-                             "шлюза" if decision == "deny" else f"{host} не находится")
-            return
-        try:
-            up_r, up_w = await asyncio.wait_for(asyncio.open_connection(ip, port), 15)
-        except (OSError, asyncio.TimeoutError):
-            self.audit.emit("tunnel", client=client, dest=f"{host}:{port}", ip=ip, decision="error", rule="connect")
-            await self.reply(writer, 504, f"{host}:{port} не отвечает")
-            return
-        writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        await writer.drain()
-        # первое сообщение клиента – ClientHello: имя в нём должно совпасть с адресом CONNECT
-        try:
-            first = await asyncio.wait_for(reader.read(16384), 30)
-        except asyncio.TimeoutError:
-            first = b""
-        sni = sni_of(first) if first else None
-        bad = None
-        if sni is False and not self.policy.non_tls:
-            bad = "not-tls"
-        elif isinstance(sni, str) and sni != host:
-            bad = f"sni-mismatch:{sni[:100]}"
-        if bad:
-            if self.enforce:
-                up_w.close()
-                self.audit.emit("tunnel", client=client, dest=f"{host}:{port}", ip=ip, decision="deny", rule=bad)
-                return
-            decision, rule = "would_deny", bad
-        # открытие – сразу (соединения к API живут долго), закрытие – с объёмами
-        self.audit.emit("tunnel", phase="open", client=client, dest=f"{host}:{port}", ip=ip,
-                        sni=sni if isinstance(sni, str) else None, decision=decision, rule=rule)
-        limit = int(float(self.policy.limits["upload_mb_per_hour"]) * 1024 * 1024)
-        counts = {"up": 0, "down": 0}
-        over = {"hit": False}
 
-        async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, key: str, data: bytes = b"") -> None:
+        vpn_route = self.policy.check_tunnel(client, host, port, explicit_tunnel=explicit_tunnel)
+        if explicit_tunnel and vpn_route is None:
+            self.audit.emit("tunnel", client=client, dest=f"{host}:{port}", tunnel=explicit_tunnel,
+                            decision="deny", rule="vpn-not-allowed")
+            await self.reply(writer, 403, f"доступ в туннель {explicit_tunnel} к {host}:{port} не разрешён блоку")
+            return
+
+        tunnel_name: str | None = None
+        tunnel_extra: dict[str, Any] = {}
+        allow_non_tls = self.policy.non_tls
+        ip: str | None = None
+
+        if vpn_route is not None and self.tunnels is not None:
+            tunnel_name, rule = vpn_route
+            decision = "allow"
+            tcfg = self.policy.tunnels_cfg.get(tunnel_name) or {}
+            plugin = self.tunnels.get(tunnel_name)
+            allow_non_tls = allow_non_tls or bool((tcfg.get("options") or {}).get("allow_non_tls", False))
+            tunnel_extra = {
+                "tunnel": tunnel_name,
+                "plugin": plugin.kind if plugin else tcfg.get("kind"),
+                "mfa_state": plugin.mfa_state if plugin else "none",
+                "data_class": tcfg.get("data_class"),
+            }
             try:
-                while True:
-                    if data:
-                        chunk, data = data, b""
-                    else:
-                        chunk = await asyncio.wait_for(src.read(65536), float(self.policy.limits["idle_timeout_s"]))
-                    if not chunk:
-                        break
-                    counts[key] += len(chunk)
-                    if key == "up" and limit and self.uploaded(client, host, len(chunk)) > limit:
-                        over["hit"] = True
-                        if self.enforce:
-                            break
-                    dst.write(chunk)
-                    await dst.drain()
-            except (ConnectionError, asyncio.TimeoutError, OSError):
-                pass
-            finally:
-                try:
-                    dst.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                up_r, up_w = await self.tunnels.dial(tunnel_name, host, port, client=client, timeout=15.0)
+                if plugin:
+                    tunnel_extra["mfa_state"] = plugin.mfa_state
+            except MfaRequiredError as e:
+                tunnel_extra["mfa_state"] = e.state
+                self.audit.emit("tunnel", client=client, dest=f"{host}:{port}", decision="deny",
+                                rule="mfa-required", **tunnel_extra)
+                extra_hdr = f"X-Netgw-Tunnel: {tunnel_name}\r\nX-Netgw-Mfa-State: {e.state}\r\n"
+                await self.reply(writer, 503, f"туннель {tunnel_name} ожидает подтверждения MFA ({e.state})",
+                                 extra=extra_hdr)
+                return
+            except (TunnelError, OSError, asyncio.TimeoutError) as e:
+                self.audit.emit("tunnel", client=client, dest=f"{host}:{port}", decision="error",
+                                rule="tunnel-connect", error=str(e)[:200], **tunnel_extra)
+                await self.reply(writer, 504, f"туннель {tunnel_name}: {host}:{port} не отвечает")
+                return
+        else:
+            ip, decision, rule = await self.admit(client, host, port, "tunnel")
+            if ip is None:
+                self.audit.emit("tunnel", client=client, dest=f"{host}:{port}", decision=decision, rule=rule)
+                await self.reply(writer, 403 if decision == "deny" else 502,
+                                 f"выход на {host}:{port} закрыт ({rule}) – адрес добавляет служба безопасности в список "
+                                 "шлюза" if decision == "deny" else f"{host} не находится")
+                return
+            try:
+                up_r, up_w = await asyncio.wait_for(asyncio.open_connection(ip, port), 15)
+            except (OSError, asyncio.TimeoutError):
+                self.audit.emit("tunnel", client=client, dest=f"{host}:{port}", ip=ip, decision="error", rule="connect")
+                await self.reply(writer, 504, f"{host}:{port} не отвечает")
+                return
 
-        await asyncio.gather(pump(reader, up_w, "up", first), pump(up_r, writer, "down"))
-        if over["hit"]:
-            decision, rule = ("deny" if self.enforce else "would_deny"), "upload_mb_per_hour"
-        self.audit.emit("tunnel", phase="close", client=client, dest=f"{host}:{port}", ip=ip,
-                        sni=sni if isinstance(sni, str) else None, decision=decision, rule=rule, bytes_up=counts["up"], bytes_down=counts["down"],
-                        ms=int((time.time() - t0) * 1000))
+        try:
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+            # первое сообщение клиента – ClientHello: имя в нём должно совпасть с адресом CONNECT
+            try:
+                first = await asyncio.wait_for(reader.read(16384), 30)
+            except asyncio.TimeoutError:
+                first = b""
+            sni = sni_of(first) if first else None
+            bad = None
+            if sni is False and not allow_non_tls:
+                bad = "not-tls"
+            elif isinstance(sni, str) and sni != host:
+                bad = f"sni-mismatch:{sni[:100]}"
+            if bad:
+                if self.enforce:
+                    up_w.close()
+                    self.audit.emit("tunnel", client=client, dest=f"{host}:{port}", ip=ip, decision="deny", rule=bad,
+                                    **tunnel_extra)
+                    return
+                decision, rule = "would_deny", bad
+            # открытие – сразу (соединения к API живут долго), закрытие – с объёмами
+            self.audit.emit("tunnel", phase="open", client=client, dest=f"{host}:{port}", ip=ip,
+                            sni=sni if isinstance(sni, str) else None, decision=decision, rule=rule, **tunnel_extra)
+            limit = int(float(self.policy.limits["upload_mb_per_hour"]) * 1024 * 1024)
+            counts = {"up": 0, "down": 0}
+            over = {"hit": False}
+
+            async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, key: str, data: bytes = b"") -> None:
+                try:
+                    while True:
+                        if data:
+                            chunk, data = data, b""
+                        else:
+                            chunk = await asyncio.wait_for(src.read(65536), float(self.policy.limits["idle_timeout_s"]))
+                        if not chunk:
+                            break
+                        counts[key] += len(chunk)
+                        if key == "up" and limit and self.uploaded(client, host, len(chunk)) > limit:
+                            over["hit"] = True
+                            if self.enforce:
+                                break
+                        dst.write(chunk)
+                        await dst.drain()
+                except (ConnectionError, asyncio.TimeoutError, OSError):
+                    pass
+                finally:
+                    try:
+                        dst.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            await asyncio.gather(pump(reader, up_w, "up", first), pump(up_r, writer, "down"))
+            if over["hit"]:
+                decision, rule = ("deny" if self.enforce else "would_deny"), "upload_mb_per_hour"
+            self.audit.emit("tunnel", phase="close", client=client, dest=f"{host}:{port}", ip=ip,
+                            sni=sni if isinstance(sni, str) else None, decision=decision, rule=rule,
+                            bytes_up=counts["up"], bytes_down=counts["down"],
+                            ms=int((time.time() - t0) * 1000), **tunnel_extra)
+        finally:
+            if tunnel_name is not None and self.tunnels is not None:
+                self.tunnels.release_connection(tunnel_name)
 
     async def plain(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, client: str, method: str,
                     target: str, version: str, headers: list[tuple[str, str]]) -> None:
@@ -349,7 +433,11 @@ class Egress:
         dest = f"{host}:{port}"
         t0 = time.time()
         hmap = {k.lower(): v for k, v in headers}
-        if not self.policy.plain:
+        explicit_tunnel = hmap.get("x-netgw-tunnel")
+        vpn_route = self.policy.check_tunnel(client, host, port, explicit_tunnel=explicit_tunnel)
+        tcfg_plain = self.policy.tunnels_cfg.get(vpn_route[0]) if vpn_route else None
+        allow_plain = self.policy.plain or bool((tcfg_plain or {}).get("options", {}).get("allow_plain_http", False))
+        if not allow_plain:
             d = "deny" if self.enforce else "would_deny"
             if d == "deny":
                 self.audit.emit("http", client=client, dest=dest, method=method, decision=d, rule="plain-http")
@@ -376,12 +464,27 @@ class Egress:
                 await self.reply(writer, 413, "тело больше предела шлюза")
                 return
             body = await reader.readexactly(n)
-        ip, decision, rule = await self.admit(client, host, port, "http")
-        if ip is None:
-            self.audit.emit("http", client=client, dest=dest, method=method, decision=decision, rule=rule)
-            await self.reply(writer, 403 if decision == "deny" else 502, f"выход на {dest} закрыт ({rule})")
-            return
-        if not self.policy.plain:
+
+        tunnel_name: str | None = None
+        tunnel_extra: dict[str, Any] = {}
+        ip: str | None = None
+        if vpn_route is not None and self.tunnels is not None:
+            tunnel_name, rule = vpn_route
+            decision = "allow"
+            plugin = self.tunnels.get(tunnel_name)
+            tunnel_extra = {
+                "tunnel": tunnel_name,
+                "plugin": plugin.kind if plugin else (tcfg_plain or {}).get("kind"),
+                "mfa_state": plugin.mfa_state if plugin else "none",
+                "data_class": (tcfg_plain or {}).get("data_class"),
+            }
+        else:
+            ip, decision, rule = await self.admit(client, host, port, "http")
+            if ip is None:
+                self.audit.emit("http", client=client, dest=dest, method=method, decision=decision, rule=rule)
+                await self.reply(writer, 403 if decision == "deny" else 502, f"выход на {dest} закрыт ({rule})")
+                return
+        if not allow_plain:
             decision, rule = "would_deny", "plain-http"
         v = self.scanner.scan(urllib.parse.unquote_plus(target))
         vb = self.scanner.scan_body(body, hmap.get("content-type", "")) if body else None
@@ -395,19 +498,31 @@ class Egress:
             if top in ("block", "mask"):   # тело HTTP не правим: скрыть нельзя – значит запретить
                 if ver.enforced:
                     self.audit.emit("http", client=client, dest=dest, method=method, decision="deny",
-                                    rule="dlp", dlp=dlp)
+                                    rule="dlp", dlp=dlp, **tunnel_extra)
                     await self.reply(writer, 403, f"в запросе {ver.reason()} – такое наружу не отправляется")
                     return
                 decision, rule = "would_deny", "dlp"
         path = (u.path or "/") + (f"?{u.query}" if u.query else "")
         try:
-            up_r, up_w = await asyncio.wait_for(asyncio.open_connection(ip, port), 15)
-        except (OSError, asyncio.TimeoutError):
-            self.audit.emit("http", client=client, dest=dest, method=method, decision="error", rule="connect")
+            if tunnel_name is not None and self.tunnels is not None:
+                up_r, up_w = await self.tunnels.dial(tunnel_name, host, port, client=client, timeout=15.0)
+            else:
+                assert ip is not None
+                up_r, up_w = await asyncio.wait_for(asyncio.open_connection(ip, port), 15)
+        except MfaRequiredError as e:
+            tunnel_extra["mfa_state"] = e.state
+            self.audit.emit("http", client=client, dest=dest, method=method, decision="deny", rule="mfa-required",
+                            **tunnel_extra)
+            await self.reply(writer, 503, f"туннель {tunnel_name} ожидает подтверждения MFA ({e.state})",
+                             extra=f"X-Netgw-Tunnel: {tunnel_name}\r\nX-Netgw-Mfa-State: {e.state}\r\n")
+            return
+        except (TunnelError, OSError, asyncio.TimeoutError):
+            self.audit.emit("http", client=client, dest=dest, method=method, decision="error", rule="connect",
+                            **tunnel_extra)
             await self.reply(writer, 504, f"{dest} не отвечает")
             return
         out = [f"{method} {path} HTTP/1.1", f"Host: {u.netloc.split('@')[-1]}"]
-        out += [f"{k}: {val}" for k, val in headers if k.lower() not in HOP | {"host", "content-length"}]
+        out += [f"{k}: {val}" for k, val in headers if k.lower() not in HOP | {"host", "content-length", "x-netgw-tunnel"}]
         out += [f"Content-Length: {len(body)}"] if body or method.upper() in ("POST", "PUT", "PATCH") else []
         out += ["Connection: close", "", ""]
         up_w.write("\r\n".join(out).encode("latin-1") + body)
@@ -423,5 +538,8 @@ class Egress:
                 await writer.drain()
         finally:
             up_w.close()
+            if tunnel_name is not None and self.tunnels is not None:
+                self.tunnels.release_connection(tunnel_name)
         self.audit.emit("http", client=client, dest=dest, method=method, ip=ip, decision=decision, rule=rule,
-                        bytes_up=len(body), bytes_down=down, ms=int((time.time() - t0) * 1000), dlp=dlp)
+                        bytes_up=len(body), bytes_down=down, ms=int((time.time() - t0) * 1000), dlp=dlp,
+                        **tunnel_extra)

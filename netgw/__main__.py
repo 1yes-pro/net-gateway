@@ -1,13 +1,14 @@
 """python -m netgw <команда>
 
-  egress   прокси выхода (3128), служебный HTTP (8081: /healthz, /metrics, /v1/policy, /v1/scan) и вход к
-           LiteLLM (8080: только пути запросов к моделям)
-  llm      LiteLLM с DLP шлюза (127.0.0.1:4000) – конфигурация собирается из gateway.yaml при старте
-  render   показать конфигурацию LiteLLM, которую соберёт шлюз
-  check    проверить gateway.yaml
-  scan     проверить текст из stdin: что найдёт DLP и что сделает
-  token    токен клиента прокси: python -m netgw token <клиент> (нужен NETGW_CLIENT_SECRET)
-  cedar-schema   схема и базовые правила Cedar шлюза (для правил компании в секции cedar)
+  egress       прокси выхода (3128), служебный HTTP (8081: /healthz, /metrics, /v1/policy, /v1/scan, /_tunnels),
+               вход к LiteLLM (8080: только пути запросов к моделям) и менеджер туннелей
+  llm          LiteLLM с DLP шлюза (127.0.0.1:4000) – конфигурация собирается из gateway.yaml при старте
+  render       показать конфигурацию LiteLLM, которую соберёт шлюз
+  check        проверить gateway.yaml (включая секцию tunnels и правила vpn:)
+  scan         проверить текст из stdin: что найдёт DLP и что сделает
+  token        токен клиента прокси: python -m netgw token <клиент> (нужен NETGW_CLIENT_SECRET)
+  relay-agent  исходящий edge-коннектор для туннеля kind: relay (нужен NETGW_RELAY_TOKEN)
+  cedar-schema схема и базовые правила Cedar шлюза (для правил компании в секции cedar)
 
 Конфигурация – NETGW_CONFIG (по умолчанию /etc/netgw/gateway.yaml).
 """
@@ -44,14 +45,18 @@ def main(argv: list[str]) -> int:
             return 2
         print(client_token(client_secret(), argv[1]))
         return 0
+    if cmd == "relay-agent":
+        return _run_relay_agent(argv[1:])
     try:
         cfg = load(path)
     except (OSError, ConfigError) as e:
         print(f"конфигурация {path}: {e}", file=sys.stderr)
         return 2
     if cmd == "check":
+        tcount = len(cfg.get("tunnels") or {})
         print(f"{path}: в порядке – режим выхода {cfg['egress']['mode']}, DLP {cfg['dlp']['mode']}, "
-              f"адресов в списке {len(cfg['egress']['allow'])}, провайдеров моделей {len(cfg['llm']['upstreams'])}")
+              f"адресов в списке {len(cfg['egress']['allow'])}, провайдеров моделей {len(cfg['llm']['upstreams'])}"
+              + (f", туннелей {tcount}" if tcount else ""))
         return 0
     if cmd == "render":
         from .llm import render
@@ -76,19 +81,23 @@ def main(argv: list[str]) -> int:
 async def run_egress(cfg: dict) -> int:
     from .api import Api, Front
     from .egress import Egress
+    from .tunnels import TunnelManager
     audit = Audit(cfg.get("audit"), cfg.get("org", ""))
     scanner = Scanner(cfg["dlp"], salt())
-    eg = Egress(cfg, audit, scanner)
+    tm = TunnelManager(cfg, audit)
+    eg = Egress(cfg, audit, scanner, tunnels=tm)
     if cfg["egress"]["clients"]["auth"] == "token" and not client_secret():
         print("egress.clients.auth: token – нужен NETGW_CLIENT_SECRET", file=sys.stderr)
         return 2
+    await tm.start()
     s1 = await eg.serve("0.0.0.0", int(os.environ.get("NETGW_PROXY_PORT", "3128")))
-    s2_api = Api(cfg, audit, scanner)
+    s2_api = Api(cfg, audit, scanner, tunnels=tm)
     s2 = await s2_api.serve("0.0.0.0", int(os.environ.get("NETGW_API_PORT", "8081")))
     s3 = await Front(audit, ("127.0.0.1", int(os.environ.get("NETGW_LITELLM_PORT", "4000"))),
-                     int(cfg["llm"]["max_request_mb"])).serve("0.0.0.0", int(os.environ.get("NETGW_LLM_PORT", "8080")))
+                     int(cfg["llm"]["max_request_mb"]), tunnels=tm).serve(
+                         "0.0.0.0", int(os.environ.get("NETGW_LLM_PORT", "8080")))
     audit.emit("start", decision="allow", mode=cfg["egress"]["mode"], dlp_mode=cfg["dlp"]["mode"],
-               allow=len(cfg["egress"]["allow"]))
+               allow=len(cfg["egress"]["allow"]), tunnels=len(tm.plugins))
     api = s2_api
 
     async def watch() -> None:
@@ -107,11 +116,60 @@ async def run_egress(cfg: dict) -> int:
                 audit.emit("config", decision="error", error=str(e)[:300])
                 continue
             eg.reload(new)
+            await tm.reload(new)
             api.cfg, api.scanner = new, eg.scanner
             audit.emit("config", decision="allow", mode=new["egress"]["mode"], dlp_mode=new["dlp"]["mode"],
-                       allow=len(new["egress"]["allow"]))
-    async with s1, s2, s3:
-        await asyncio.gather(s1.serve_forever(), s2.serve_forever(), s3.serve_forever(), watch())
+                       allow=len(new["egress"]["allow"]), tunnels=len(tm.plugins))
+    try:
+        async with s1, s2, s3:
+            await asyncio.gather(s1.serve_forever(), s2.serve_forever(), s3.serve_forever(), watch())
+    finally:
+        await tm.stop()
+    return 0
+
+
+def _run_relay_agent(argv: list[str]) -> int:
+    """python -m netgw relay-agent <gateway_host:port> <tunnel_name> [--tls] [--agent-id ID] [--allow host:port,...]"""
+    if len(argv) < 2:
+        print("python -m netgw relay-agent <host:port> <туннель> [--tls] [--agent-id ID] [--allow a:1,b:2]; "
+              "нужен NETGW_RELAY_TOKEN", file=sys.stderr)
+        return 2
+    token = os.environ.get("NETGW_RELAY_TOKEN", "")
+    if not token:
+        print("нужен NETGW_RELAY_TOKEN", file=sys.stderr)
+        return 2
+    host, _, ps = argv[0].rpartition(":")
+    if not host or not ps.isdigit():
+        print("адрес шлюза – host:port", file=sys.stderr)
+        return 2
+    tunnel = argv[1]
+    use_tls = "--tls" in argv[2:]
+    agent_id = os.uname().nodename if hasattr(os, "uname") else "edge"
+    local_allow = None
+    i = 2
+    while i < len(argv):
+        if argv[i] == "--agent-id" and i + 1 < len(argv):
+            agent_id = argv[i + 1]
+            i += 2
+        elif argv[i] == "--allow" and i + 1 < len(argv):
+            local_allow = [x.strip() for x in argv[i + 1].split(",") if x.strip()]
+            i += 2
+        else:
+            i += 1
+    import ssl
+    from .tunnel_plugins.relay import RelayAgent
+    ctx = ssl.create_default_context() if use_tls else None
+
+    async def loop() -> None:
+        agent = RelayAgent(host.strip("[]"), int(ps), tunnel, token, agent_id=agent_id,
+                           ssl_ctx=ctx, local_allow=local_allow)
+        while True:
+            try:
+                await agent.run_once()
+            except Exception as e:  # noqa: BLE001
+                print(f"relay-agent ({tunnel}): переподключение через 5с ({e})", file=sys.stderr)
+                await asyncio.sleep(5)
+    asyncio.run(loop())
     return 0
 
 
