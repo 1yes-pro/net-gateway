@@ -1,8 +1,18 @@
 # Журнал изменений
 
-## Не выпущено
+## 1.3.0 – 2026-12-15
 
-- Документ архитектуры туннелей во внутренние сети заказчика (`docs/tunnels.md`); реализации нет.
+Плагинные туннели во внутренние сети заказчика (VPN + MFA + Relay).
+- Расширяемая система плагинов туннелей (`netgw/tunnel_plugins/`, интерфейс `TunnelPlugin`, динамическая загрузка
+  `plugin: "module:Class"` и `tunnel_plugins_dir`).
+- Встроенные плагины: `wireguard` (unprivileged `userspace` по умолчанию и `kernel`), `openvpn` (с поддержкой
+  `--management` CRV1/SCRV1 MFA), `relay` (исходящий мост `python -m netgw relay-agent` для сетей без входящего VPN).
+- Модуль MFA (`netgw/tunnel_plugins/mfa.py`): RFC 6238 TOTP (`kind: totp`), интерактивное MFA через «Решения» 1Yes
+  (`kind: decision`, `session_ttl`, проактивная переавторизация) и `kind: webhook`.
+- Поддержка `vpn:<туннель>/хост:порт` в `network:` блоков (строгое сужение `allow` туннеля), TCP-проброс `ports:`,
+  повышение `data_class` сессии и control API (`GET /_tunnels`, `POST /_tunnels/<name>/mfa`, `start|stop|restart`).
+- Обновлены `docs/tunnels.md`, `gateway.example.yaml`, `README.md` и `scripts/build-image.sh` (упаковка подкаталогов
+  `netgw/tunnel_plugins/`).
 
 ## 1.2.0 – 2026-11-30
 

@@ -12,7 +12,7 @@ cosign verify "$BASE" \
 echo "подпись базового образа проверена: $BASE"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/app/netgw"
-cp netgw/*.py "$work/app/netgw/"
+(cd netgw && find . -name '*.py' -print0 | xargs -0 -I{} sh -c 'mkdir -p "$1/$(dirname "$2")" && cp "$2" "$1/$2"' _ "$work/app/netgw" {})
 mkdir -p "$work/app/vendor"
 grep -v '^#' VENDOR | while read -r url sum; do   # колёса – по sha256, распаковываются в /app/vendor
   [ -n "$url" ] || continue
