@@ -67,11 +67,14 @@ def load_sidecar_config(
     req_name = (tunnel_name if tunnel_name is not None else os.environ.get("NETGW_TUNNEL_NAME", "")).strip().lower()
 
     if raw_tc:
-        p = Path(raw_tc)
-        if p.is_file():
-            text = p.read_text(encoding="utf-8")
-        else:
-            text = raw_tc
+        text = raw_tc
+        if not raw_tc.startswith(("{", "[")) and "\n" not in raw_tc and len(raw_tc) < 255:
+            try:
+                p = Path(raw_tc)
+                if p.is_file():
+                    text = p.read_text(encoding="utf-8")
+            except OSError:
+                pass
         try:
             data = _parse_yaml_or_json(text)
         except Exception as e:  # noqa: BLE001

@@ -411,7 +411,7 @@ tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=2026-01-01 \
 
 crane append -b "$BASE" -f "$work/layer.tar" -t "${DEST}.tmp" >/dev/null
 crane mutate "${DEST}.tmp" -t "$DEST" \
-  --entrypoint= \
+  --entrypoint=/usr/bin/env \
   --cmd=python,-m,netgw,egress \
   -l org.opencontainers.image.source=https://github.com/1yes-pro/net-gateway \
   -l org.opencontainers.image.version="$VER" \
