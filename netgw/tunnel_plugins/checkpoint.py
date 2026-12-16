@@ -15,11 +15,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import shlex
 import shutil
 import socket
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from .base import (
@@ -40,8 +43,20 @@ _SNX_CONNECTED_MARKERS = (
     "connected",
     "session established",
     "tunnel is up",
+    "interface",
+    "tun",
     "tun0",
     "tunsnx",
+)
+_SNX_ERROR_MARKERS = (
+    "failed",
+    "authentication error",
+    "denied",
+    "unauthorized",
+    "rejected",
+    "panic",
+    "error:",
+    " err ",
 )
 
 
@@ -72,6 +87,8 @@ class CheckPointPlugin(TunnelPlugin):
         self._socks_port: int | None = None
         self._iface: str = str(self.options.get("interface") or "tunsnx")
         self._last_cmd: list[str] = []
+        self._tmp_dir: str | None = None
+        self._config_path: Path | None = None
 
     @classmethod
     def validate_config(cls, cfg: dict[str, Any]) -> None:
@@ -103,7 +120,59 @@ class CheckPointPlugin(TunnelPlugin):
             return user_cfg, u
         return u or user_cfg, p
 
-    def build_command(self, *, user: str = "") -> list[str]:
+    def _cleanup_tmp_dir(self) -> None:
+        if self._tmp_dir:
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+            self._tmp_dir = None
+        self._config_path = None
+
+    def _write_snx_rs_config(self, user: str, password: str, otp: str | None = None) -> str:
+        """Записать 0600-файл конфигурации `snx-rs` во временном каталоге 0700 (пароль в base64, не в argv)."""
+        self._cleanup_tmp_dir()
+        tmp_dir = tempfile.mkdtemp(prefix=f"netgw-cp-{self.name}-")
+        os.chmod(tmp_dir, 0o700)
+        self._tmp_dir = tmp_dir
+        cfg_path = Path(tmp_dir) / "snx-rs.conf"
+        server_name = self.gateway_host if self.gateway_port == 443 else f"{self.gateway_host}:{self.gateway_port}"
+        login_type = str(self.options.get("login_type") or "vpn").strip()
+        lines: list[str] = [
+            f"server-name={server_name}",
+            f"login-type={login_type}",
+        ]
+        if user:
+            lines.append(f"user-name={user}")
+        if password:
+            pw_b64 = base64.b64encode(password.encode("utf-8")).decode("ascii")
+            lines.append(f"password={pw_b64}")
+        if otp:
+            lines.append(f"mfa-code={otp}")
+        lines.extend([
+            "no-dns=true",
+            "no-split-dns=true",
+            "default-route=false",
+        ])
+        tunnel_type = str(self.options.get("tunnel_type") or "").strip().lower()
+        if tunnel_type == "ssl":
+            lines.append("tunnel-type=ssl")
+        else:
+            transport_type = str(self.options.get("transport_type") or "tcpt").strip()
+            lines.append(f"transport-type={transport_type}")
+        if self.dns:
+            lines.append(f"dns-servers={','.join(self.dns)}")
+        if self.options.get("ignore_server_cert") is True:
+            lines.append("ignore-server-cert=true")
+
+        content = ("\n".join(lines) + "\n").encode("utf-8")
+        fd = os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, content)
+        finally:
+            os.close(fd)
+        os.chmod(cfg_path, 0o600)
+        self._config_path = cfg_path
+        return str(cfg_path)
+
+    def build_command(self, *, user: str = "", config_path: str | None = None) -> list[str]:
         """Собрать безопасную командную строку для выбранного бэкенда (`snx-rs` / `snx` / `custom`, без пароля)."""
         host = self.gateway_host
         port = self.gateway_port
@@ -112,16 +181,20 @@ class CheckPointPlugin(TunnelPlugin):
 
         if self.backend == "snx-rs":
             binary = str(self.options.get("binary") or "snx-rs")
-            cmd: list[str] = [binary, "--server", host]
-            if port != 443:
-                cmd.extend(["--port", str(port)])
-            if user:
-                cmd.extend(["--username", user])
-            login_type = str(self.options.get("login_type") or "").strip()
-            if login_type:
-                cmd.extend(["--login-type", login_type])
-            if self.mode == "userspace" and self.options.get("snx_mode"):
-                cmd.extend(["--mode", str(self.options["snx_mode"])])
+            if config_path:
+                log_level = str(self.options.get("log_level") or "info").strip()
+                cmd = [binary, "-c", str(config_path), "-m", "standalone", "-l", log_level]
+            else:
+                cmd = [binary, "--server", host]
+                if port != 443:
+                    cmd.extend(["--port", str(port)])
+                if user:
+                    cmd.extend(["--username", user])
+                login_type = str(self.options.get("login_type") or "").strip()
+                if login_type:
+                    cmd.extend(["--login-type", login_type])
+                if self.mode == "userspace" and self.options.get("snx_mode"):
+                    cmd.extend(["--mode", str(self.options["snx_mode"])])
         elif self.backend == "snx":
             binary = str(self.options.get("binary") or "snx")
             cmd = [binary, "-s", host]
@@ -218,16 +291,24 @@ class CheckPointPlugin(TunnelPlugin):
 
     async def _launch(self, *, otp: str | None = None, is_push_mfa: bool = False) -> None:
         user, password = self._load_credentials()
-        cmd = self.build_command(user=user)
+        use_cfg = self.backend == "snx-rs" and (
+            self._runner is None or bool(self.options.get("use_config_file", False))
+        )
+        if use_cfg:
+            config_path = self._write_snx_rs_config(user, password, otp)
+            cmd = self.build_command(user=user, config_path=config_path)
+            stdin_data = b""
+        else:
+            cmd = self.build_command(user=user)
+            stdin_data = self.build_stdin_payload(password, otp)
         self._last_cmd = list(cmd)
-        stdin_data = self.build_stdin_payload(password, otp)
         wait_timeout = float(
             self.mfa.timeout_s if is_push_mfa and self.mfa is not None
             else self.options.get("start_timeout_s", 30.0)
         )
-        proc = await self._spawn(cmd, stdin_data)
-        self._proc = proc
         try:
+            proc = await self._spawn(cmd, stdin_data)
+            self._proc = proc
             await self._wait_connected(proc, timeout=wait_timeout)
         except Exception:
             await self._terminate_proc()
@@ -270,24 +351,45 @@ class CheckPointPlugin(TunnelPlugin):
                 raise TunnelError(f"checkpoint ({self.backend}): отказ подключения")
             return
         deadline = time.time() + max(timeout, 0.2)
+        recent_lines: list[str] = []
         while time.time() < deadline:
-            if getattr(proc, "returncode", None) is not None:
-                raise TunnelError(f"checkpoint ({self.backend}) завершился с кодом {proc.returncode}")
             stdout = getattr(proc, "stdout", None)
+            if getattr(proc, "returncode", None) is not None:
+                if stdout is not None:
+                    for _ in range(10):
+                        try:
+                            rem = await asyncio.wait_for(stdout.readline(), 0.05)
+                        except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+                            break
+                        if not rem:
+                            break
+                        txt = rem.decode("utf-8", "replace").strip()
+                        if txt:
+                            recent_lines.append(txt)
+                tail = "; ".join(recent_lines[-3:])[:200]
+                detail = f": {tail}" if tail else ""
+                raise TunnelError(f"checkpoint ({self.backend}) завершился с кодом {proc.returncode}{detail}")
             if stdout is not None:
                 try:
                     raw = await asyncio.wait_for(stdout.readline(), 0.2)
                     if raw:
-                        low = raw.decode("utf-8", "replace").lower()
+                        txt = raw.decode("utf-8", "replace").strip()
+                        if txt:
+                            recent_lines.append(txt)
+                            if len(recent_lines) > 20:
+                                recent_lines = recent_lines[-20:]
+                        low = txt.lower()
+                        if any(m in low for m in _SNX_ERROR_MARKERS) or low.startswith("error"):
+                            raise TunnelError(f"checkpoint: {txt[:200]}")
                         if any(m in low for m in _SNX_CONNECTED_MARKERS):
                             return
-                        if "failed" in low or "authentication error" in low or "denied" in low:
-                            raise TunnelError(f"checkpoint: {raw.decode('utf-8', 'replace').strip()[:160]}")
                 except asyncio.TimeoutError:
                     pass
             else:
                 await asyncio.sleep(0.05)
-        raise TunnelError(f"checkpoint ({self.backend}): истёк таймаут подключения ({int(timeout)} с)")
+        tail = "; ".join(recent_lines[-3:])[:160]
+        detail = f" ({tail})" if tail else ""
+        raise TunnelError(f"checkpoint ({self.backend}): истёк таймаут подключения ({int(timeout)} с){detail}")
 
     async def on_mfa_authenticated(self, credential: str | None = None) -> None:
         if self._proc is None and not self.options.get("socks_addr") and self.gateway_host:
@@ -296,22 +398,22 @@ class CheckPointPlugin(TunnelPlugin):
         await super().on_mfa_authenticated(credential)
 
     async def _terminate_proc(self) -> None:
-        if self._proc is None:
-            return
         proc = self._proc
         self._proc = None
-        try:
-            proc.terminate()
-            wait_coro = proc.wait()
-            if asyncio.iscoroutine(wait_coro):
-                await asyncio.wait_for(wait_coro, 3.0)
-        except (ProcessLookupError, asyncio.TimeoutError):
+        if proc is not None:
             try:
-                proc.kill()
+                proc.terminate()
+                wait_coro = proc.wait()
+                if asyncio.iscoroutine(wait_coro):
+                    await asyncio.wait_for(wait_coro, 3.0)
+            except (ProcessLookupError, asyncio.TimeoutError):
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
             except Exception:  # noqa: BLE001
                 pass
-        except Exception:  # noqa: BLE001
-            pass
+        self._cleanup_tmp_dir()
 
     async def stop(self) -> None:
         await self._terminate_proc()

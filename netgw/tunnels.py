@@ -161,6 +161,15 @@ def match_tunnel_target(pattern: str, host: str, port: int, default_ports: set[i
     return h == p_host
 
 
+def target_allowed(allow: list[str], host: str, port: int, default_ports: set[int] | None = None) -> str | None:
+    """Вернуть совпавший шаблон из списка `allow` туннеля или None."""
+    dports = default_ports or {443}
+    for pat in allow or []:
+        if match_tunnel_target(pat, host, port, dports):
+            return pat
+    return None
+
+
 def _host_is_subset(child_host: str, parent_host: str) -> bool:
     """True, если любое имя/IP, попадающее под `child_host`, гарантированно попадает под `parent_host`."""
     if parent_host == "*":
@@ -651,10 +660,7 @@ class TunnelManager:
         if not tcfg:
             return None
         dports = set((self.cfg.get("egress") or {}).get("ports") or [443])
-        for pat in tcfg.get("allow") or []:
-            if match_tunnel_target(pat, host, port, dports):
-                return pat
-        return None
+        return target_allowed(tcfg.get("allow") or [], host, port, dports)
 
     async def dial(self, tunnel_name: str, host: str, port: int, client: str = "-",
                    timeout: float = 15.0, *, check_cedar: bool = True,
@@ -1042,4 +1048,5 @@ __all__ = [
     "pattern_is_subset",
     "register_plugin",
     "split_target",
+    "target_allowed",
 ]

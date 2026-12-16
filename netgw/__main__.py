@@ -7,8 +7,9 @@
   check        проверить gateway.yaml (включая секцию tunnels и правила vpn:)
   scan         проверить текст из stdin: что найдёт DLP и что сделает
   token        токен клиента прокси: python -m netgw token <клиент> (нужен NETGW_CLIENT_SECRET)
-  relay-agent  исходящий edge-коннектор для туннеля kind: relay (нужен NETGW_RELAY_TOKEN)
-  cedar-schema схема и базовые правила Cedar шлюза (для правил компании в секции cedar)
+  relay-agent     исходящий edge-коннектор для туннеля kind: relay (нужен NETGW_RELAY_TOKEN)
+  tunnel-sidecar  изолированный sidecar туннеля (SOCKS5 :1080 + /healthz :8081) для TUN-подов (snx-rs и др.)
+  cedar-schema    схема и базовые правила Cedar шлюза (для правил компании в секции cedar)
 
 Конфигурация – NETGW_CONFIG (по умолчанию /etc/netgw/gateway.yaml).
 """
@@ -47,6 +48,9 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "relay-agent":
         return _run_relay_agent(argv[1:])
+    if cmd == "tunnel-sidecar":
+        from .tunnel_sidecar import run_sidecar_cli
+        return run_sidecar_cli(argv[1:])
     try:
         cfg = load(path)
     except (OSError, ConfigError) as e:

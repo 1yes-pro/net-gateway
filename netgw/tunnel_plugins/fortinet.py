@@ -19,9 +19,12 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shlex
 import shutil
 import socket
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from .base import (
@@ -32,6 +35,7 @@ from .base import (
     TunnelState,
     dial_socks5,
     parse_credentials,
+    parse_dns_server,
     parse_host_port,
     pick_free_port,
     streams_from_socket,
@@ -85,6 +89,10 @@ class FortinetPlugin(TunnelPlugin):
         self._socks_port: int | None = None
         self._iface: str = str(self.options.get("interface") or f"ft_{re.sub(r'[^a-z0-9]', '', name)[:11] or 'gw'}")
         self._last_cmd: list[str] = []
+        self._configured_dns: list[str] = list(self.dns)
+        self._discovered_dns: list[str] = []
+        self._tmp_dir: str | None = None
+        self._dns_file: Path | None = None
 
     @classmethod
     def validate_config(cls, cfg: dict[str, Any]) -> None:
@@ -121,7 +129,8 @@ class FortinetPlugin(TunnelPlugin):
         return str(self.cfg.get("servercert") or self.options.get("servercert") or "").strip()
 
     def build_command(self, gateway: str, *, socks_port: int | None = None, user: str = "",
-                      servercert: str = "", auth_timeout_s: float | None = None) -> list[str]:
+                      servercert: str = "", auth_timeout_s: float | None = None,
+                      dns_file: str | None = None) -> list[str]:
         """Собрать безопасную командную строку `openconnect --protocol=fortinet` (без паролей и OTP)."""
         binary = str(self.options.get("binary") or "openconnect")
         cmd: list[str] = [binary, "--protocol=fortinet", "--non-inter", "--passwd-on-stdin"]
@@ -136,7 +145,14 @@ class FortinetPlugin(TunnelPlugin):
             script_cmd = str(self.options.get("script_tun_cmd") or "").strip()
             if not script_cmd:
                 sp = socks_port if socks_port is not None else int(self.options.get("socks_port") or 1080)
-                script_cmd = f"ocproxy -D 127.0.0.1:{sp}"
+                if dns_file:
+                    inner = (
+                        f'printf "%s\\n" "${{INTERNAL_IP4_DNS:-}}" > {shlex.quote(str(dns_file))}; '
+                        f"exec ocproxy -D 127.0.0.1:{sp}"
+                    )
+                    script_cmd = f"sh -c {shlex.quote(inner)}"
+                else:
+                    script_cmd = f"ocproxy -D 127.0.0.1:{sp}"
             cmd.extend(["--script-tun", "--script", script_cmd])
         else:
             cmd.extend(["--interface", self._iface])
@@ -227,16 +243,25 @@ class FortinetPlugin(TunnelPlugin):
 
         for gw in self.gateways:
             await self._terminate_proc()
+            self._discovered_dns = []
+            self.dns = list(self._configured_dns)
             socks_port: int | None = None
+            dns_file_str: str | None = None
             if self.mode == "userspace":
                 socks_port = int(self.options.get("socks_port") or pick_free_port())
                 self._socks_host, self._socks_port = "127.0.0.1", socks_port
+                if not str(self.options.get("script_tun_cmd") or "").strip():
+                    self._tmp_dir = tempfile.mkdtemp(prefix=f"netgw-ft-{self.name}-")
+                    os.chmod(self._tmp_dir, 0o700)
+                    self._dns_file = Path(self._tmp_dir) / "dns.txt"
+                    dns_file_str = str(self._dns_file)
             cmd = self.build_command(
                 gw,
                 socks_port=socks_port,
                 user=user,
                 servercert=servercert,
                 auth_timeout_s=wait_timeout if is_push_mfa else None,
+                dns_file=dns_file_str,
             )
             self._last_cmd = list(cmd)
             stdin_data = self.build_stdin_payload(password, otp)
@@ -244,6 +269,7 @@ class FortinetPlugin(TunnelPlugin):
                 proc = await self._spawn(cmd, stdin_data)
                 self._proc = proc
                 await self._wait_connected(proc, timeout=wait_timeout)
+                self._load_discovered_dns()
                 self.active_gateway = gw
                 if is_push_mfa and self.mfa is not None:
                     self.mfa.mark_approved(self.name, reason="push-approved")
@@ -332,27 +358,69 @@ class FortinetPlugin(TunnelPlugin):
             return
         await super().on_mfa_authenticated(credential)
 
+    def _cleanup_tmp_dir(self) -> None:
+        if self._tmp_dir:
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+            self._tmp_dir = None
+        self._dns_file = None
+
+    def _load_discovered_dns(self) -> list[str]:
+        """Считать DNS-серверы из файла `INTERNAL_IP4_DNS`, записанного `--script`, и слить в `self.dns`."""
+        if self._dns_file is None or not self._dns_file.is_file():
+            return list(self._discovered_dns)
+        try:
+            raw = self._dns_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return list(self._discovered_dns)
+        found: list[str] = []
+        for tok in re.split(r"[\s,;]+", raw):
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                dip, dport = parse_dns_server(tok)
+            except ValueError:
+                continue
+            if ":" in dip and dport != 53:
+                norm = f"[{dip}]:{dport}"
+            elif dport != 53:
+                norm = f"{dip}:{dport}"
+            else:
+                norm = dip
+            if norm not in found:
+                found.append(norm)
+        if found:
+            self._discovered_dns = found
+            merged = list(self._configured_dns)
+            for srv in found:
+                if srv not in merged:
+                    merged.append(srv)
+            self.dns = merged
+        return list(self._discovered_dns)
+
     async def _terminate_proc(self) -> None:
-        if self._proc is None:
-            return
         proc = self._proc
         self._proc = None
-        try:
-            proc.terminate()
-            wait_coro = proc.wait()
-            if asyncio.iscoroutine(wait_coro):
-                await asyncio.wait_for(wait_coro, 3.0)
-        except (ProcessLookupError, asyncio.TimeoutError):
+        if proc is not None:
             try:
-                proc.kill()
+                proc.terminate()
+                wait_coro = proc.wait()
+                if asyncio.iscoroutine(wait_coro):
+                    await asyncio.wait_for(wait_coro, 3.0)
+            except (ProcessLookupError, asyncio.TimeoutError):
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
             except Exception:  # noqa: BLE001
                 pass
-        except Exception:  # noqa: BLE001
-            pass
+        self._cleanup_tmp_dir()
 
     async def stop(self) -> None:
         await self._terminate_proc()
         self.active_gateway = None
+        self._discovered_dns = []
+        self.dns = list(self._configured_dns)
         self.state = TunnelState.STOPPED
         self._emit("vpn", decision="allow", rule="stop", state=self.state.value)
 
@@ -367,10 +435,14 @@ class FortinetPlugin(TunnelPlugin):
             try:
                 _, w = await asyncio.wait_for(asyncio.open_connection(self._socks_host, self._socks_port), 2.0)
                 w.close()
+                if not self._discovered_dns:
+                    self._load_discovered_dns()
                 return True
             except OSError:
                 self.state = TunnelState.DEGRADED
                 return False
+        if not self._discovered_dns:
+            self._load_discovered_dns()
         return True
 
     async def dial(self, host: str, port: int, timeout: float = 15.0) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
@@ -408,4 +480,6 @@ class FortinetPlugin(TunnelPlugin):
             st["active_gateway"] = self.active_gateway
         if self._socks_host and self._socks_port:
             st["socks"] = f"{self._socks_host}:{self._socks_port}"
+        if self._discovered_dns:
+            st["discovered_dns"] = list(self._discovered_dns)
         return st
