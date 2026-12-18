@@ -398,6 +398,17 @@ else
     pyyaml==6.0.2 cedarpy==4.12.2
 fi
 
+echo "[3.5/5] Добавление пользователя nonroot (uid/gid 65532) в /etc/passwd и /etc/group для ssh..."
+mkdir -p "$rootfs/etc"
+crane export "$BASE" - | tar -xC "$rootfs" etc/passwd etc/group
+if ! grep -q ':65532:' "$rootfs/etc/passwd"; then
+  echo 'nonroot:x:65532:65532:nonroot:/tmp:/bin/sh' >> "$rootfs/etc/passwd"
+fi
+if ! grep -q ':65532:' "$rootfs/etc/group"; then
+  echo 'nonroot:x:65532:' >> "$rootfs/etc/group"
+fi
+chmod 0644 "$rootfs/etc/passwd" "$rootfs/etc/group"
+
 echo "[4/5] Копирование netgw/ -> /app/netgw..."
 (
   cd netgw
