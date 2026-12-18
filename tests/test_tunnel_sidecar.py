@@ -156,7 +156,7 @@ async def _socks5_connect_raw(socks_port: int, host: str, port: int, atyp: int =
 
 class TestVersionAndHelpers(unittest.TestCase):
     def test_version_bumped(self) -> None:
-        self.assertEqual(__version__, "1.4.1")
+        self.assertEqual(__version__, "1.4.2")
 
     def test_target_allowed_helper(self) -> None:
         self.assertEqual(target_allowed(["*.mfg.local:5001", "10.10.0.0/16:443"], "api.mfg.local", 5001), "*.mfg.local:5001")
@@ -349,7 +349,7 @@ class TestCheckPointSnxRs(unittest.TestCase):
 
     def test_snx_rs_real_launch_path_uses_config_file_and_empty_stdin(self) -> None:
         async def _run() -> None:
-            for marker in ("connected", "tunnel is up", "interface", "tun"):
+            for marker in ("connected", "tunnel is up", "tun0", "tunsnx"):
                 self.assertIn(marker, _SNX_CONNECTED_MARKERS)
 
             os.environ["NETGW_TEST_CP_REAL_CREDS"] = "real_user\nreal_cp_secret_99"

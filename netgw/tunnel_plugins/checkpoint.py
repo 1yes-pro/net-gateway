@@ -43,8 +43,10 @@ _SNX_CONNECTED_MARKERS = (
     "connected",
     "session established",
     "tunnel is up",
-    "interface",
-    "tun",
+    "interface up",
+    "assigned ip",
+    "got ip",
+    "ip address:",
     "tun0",
     "tunsnx",
 )
@@ -57,7 +59,27 @@ _SNX_ERROR_MARKERS = (
     "panic",
     "error:",
     " err ",
+    "io error",
+    "os error",
 )
+
+
+def _strip_log_ts(low: str) -> str:
+    s = low.lstrip()
+    parts = s.split(None, 2)
+    if len(parts) >= 2 and parts[0][:4].isdigit() and ("t" in parts[0] or "-" in parts[0]):
+        return " ".join(parts[1:])
+    return s
+
+
+def _is_warn_line(low: str) -> bool:
+    s = _strip_log_ts(low)
+    return s.startswith(("warn ", "warn:", "[warn]", "warning:"))
+
+
+def _is_info_line(low: str) -> bool:
+    s = _strip_log_ts(low)
+    return s.startswith(("info ", "info:", "[info]", "debug ", "debug:", "[debug]", "trace ", "trace:"))
 
 
 def _extract_gateway(cfg: dict[str, Any]) -> tuple[str, int] | None:
@@ -285,7 +307,7 @@ class CheckPointPlugin(TunnelPlugin):
                        gateway=self.gateway_host)
         except Exception as e:
             self.state = TunnelState.ERROR
-            self.last_error = str(e)[:300]
+            self.last_error = str(e)[:2000]
             self._emit("vpn", decision="error", rule="start", error=self.last_error)
             raise
 
@@ -356,7 +378,7 @@ class CheckPointPlugin(TunnelPlugin):
             stdout = getattr(proc, "stdout", None)
             if getattr(proc, "returncode", None) is not None:
                 if stdout is not None:
-                    for _ in range(10):
+                    for _ in range(30):
                         try:
                             rem = await asyncio.wait_for(stdout.readline(), 0.05)
                         except (asyncio.TimeoutError, Exception):  # noqa: BLE001
@@ -366,7 +388,7 @@ class CheckPointPlugin(TunnelPlugin):
                         txt = rem.decode("utf-8", "replace").strip()
                         if txt:
                             recent_lines.append(txt)
-                tail = "; ".join(recent_lines[-3:])[:200]
+                tail = " | ".join(recent_lines[-12:])[:1800]
                 detail = f": {tail}" if tail else ""
                 raise TunnelError(f"checkpoint ({self.backend}) завершился с кодом {proc.returncode}{detail}")
             if stdout is not None:
@@ -376,18 +398,31 @@ class CheckPointPlugin(TunnelPlugin):
                         txt = raw.decode("utf-8", "replace").strip()
                         if txt:
                             recent_lines.append(txt)
-                            if len(recent_lines) > 20:
-                                recent_lines = recent_lines[-20:]
+                            if len(recent_lines) > 30:
+                                recent_lines = recent_lines[-30:]
                         low = txt.lower()
-                        if any(m in low for m in _SNX_ERROR_MARKERS) or low.startswith("error"):
-                            raise TunnelError(f"checkpoint: {txt[:200]}")
-                        if any(m in low for m in _SNX_CONNECTED_MARKERS):
+                        warn_line = _is_warn_line(low)
+                        info_line = _is_info_line(low)
+                        if not warn_line and not info_line and (any(m in low for m in _SNX_ERROR_MARKERS) or low.startswith("error")):
+                            for _ in range(15):
+                                try:
+                                    rem = await asyncio.wait_for(stdout.readline(), 0.05)
+                                except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+                                    break
+                                if not rem:
+                                    break
+                                extra = rem.decode("utf-8", "replace").strip()
+                                if extra:
+                                    recent_lines.append(extra)
+                            full = " | ".join(recent_lines[-10:])[:1800]
+                            raise TunnelError(f"checkpoint: {full}")
+                        if not warn_line and any(m in low for m in _SNX_CONNECTED_MARKERS):
                             return
                 except asyncio.TimeoutError:
                     pass
             else:
                 await asyncio.sleep(0.05)
-        tail = "; ".join(recent_lines[-3:])[:160]
+        tail = " | ".join(recent_lines[-10:])[:1500]
         detail = f" ({tail})" if tail else ""
         raise TunnelError(f"checkpoint ({self.backend}): истёк таймаут подключения ({int(timeout)} с){detail}")
 

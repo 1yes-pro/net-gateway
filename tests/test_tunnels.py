@@ -1472,3 +1472,53 @@ if __name__ == "__main__":
     test_ssh_direct_and_chained()
     test_cedar_tunnel_enforcement()
     print("tunnels: ок")
+
+
+def test_checkpoint_ignores_warn_dbus_and_keeps_full_multiline_error(monkeypatch):
+    import asyncio
+    from netgw.tunnel_plugins.checkpoint import CheckPointPlugin
+    from netgw.tunnel_plugins.base import TunnelError
+
+    class FakeStdout:
+        def __init__(self, lines):
+            self._lines = [l.encode("utf-8") for l in lines]
+        async def readline(self):
+            if self._lines:
+                return self._lines.pop(0)
+            await asyncio.sleep(0.05)
+            return b""
+
+    class FakeProc:
+        def __init__(self, lines, rc=None):
+            self.stdout = FakeStdout(lines)
+            self.returncode = rc
+        def terminate(self): pass
+        def kill(self): pass
+        async def wait(self): return 0
+
+    async def _ret(val): return val
+
+    monkeypatch.setenv("TEST_CP_CREDS", "u\np")
+    p1 = CheckPointPlugin("mfg", {
+        "kind": "checkpoint", "gateway": "mfgvpn.example:443", "allow": ["a:443"],
+        "credentials_env": "TEST_CP_CREDS",
+    }, runner=lambda cmd, stdin, env: _ret(FakeProc([
+        "WARN snx_rs: Unable to start network monitoring: failed to connect to dbus\n",
+        "INFO snx_rs: tunnel is up, assigned ip 10.1.2.3\n",
+    ])))
+    asyncio.run(p1.start())
+    assert p1.state.value == "connected"
+
+    p2 = CheckPointPlugin("mfg", {
+        "kind": "checkpoint", "gateway": "mfgvpn.example:443", "allow": ["a:443"],
+        "credentials_env": "TEST_CP_CREDS",
+    }, runner=lambda cmd, stdin, env: _ret(FakeProc([
+        "WARN snx_rs: Unable to start network monitoring: dbus failed\n",
+        "ERROR snx_rs: IO Error: Read-only file system (os error 30) on /proc/sys/net/ipv4/conf/snx-tun/rp_filter\n",
+    ])))
+    try:
+        asyncio.run(p2.start())
+        raise AssertionError("expected TunnelError")
+    except TunnelError as e:
+        msg = str(e)
+        assert "Read-only file system" in msg and "snx-tun" in msg, msg

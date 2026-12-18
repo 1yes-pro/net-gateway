@@ -459,7 +459,7 @@ class TunnelSidecar:
                     raise
                 except Exception as e:  # noqa: BLE001
                     self.plugin.state = TunnelState.ERROR
-                    self.plugin.last_error = str(e)[:300]
+                    self.plugin.last_error = str(e)[:2000]
                     print(
                         f"tunnel-sidecar ({self.name}): ошибка запуска ({self.plugin.last_error}); "
                         f"повтор через {int(backoff)} с",
@@ -483,7 +483,7 @@ class TunnelSidecar:
                 raise
             except Exception as e:  # noqa: BLE001
                 healthy = False
-                self.plugin.last_error = str(e)[:300]
+                self.plugin.last_error = str(e)[:2000]
 
             if not healthy:
                 print(
