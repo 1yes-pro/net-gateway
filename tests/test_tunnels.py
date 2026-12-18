@@ -1522,3 +1522,94 @@ def test_checkpoint_ignores_warn_dbus_and_keeps_full_multiline_error(monkeypatch
     except TunnelError as e:
         msg = str(e)
         assert "Read-only file system" in msg and "snx-tun" in msg, msg
+
+
+
+def test_checkpoint_strips_ansi_on_warn_and_keeps_clean_error():
+    """ANSI-коды в выводе snx-rs не должны ломать распознавание WARN и обрывать подключение."""
+    from pathlib import Path
+    from netgw.tunnel_plugins.base import TunnelState
+    from netgw.tunnel_plugins.checkpoint import CheckPointPlugin
+
+    ansi_warn = (
+        b"\x1b[2m2026-12-18T17:16:12.847851463+00:00\x1b[0m \x1b[33m WARN\x1b[0m "
+        b"\x1b[2msnx_rs\x1b[0m\x1b[2m:\x1b[0m Unable to start network monitoring: "
+        b"failed to connect to `unix:path=/var/run/dbus/system_bus_socket`: No such file or directory (os error 2)\n"
+    )
+    connected = b"\x1b[2m2026-12-18T17:16:14+00:00\x1b[0m \x1b[32m INFO\x1b[0m snx_rs: tunnel is up, assigned ip 10.255.192.98\n"
+
+    class FakeProc:
+        def __init__(self, lines):
+            self.returncode = None
+            self._lines = list(lines)
+            self.stdout = self
+        async def readline(self):
+            return self._lines.pop(0) if self._lines else b""
+        def terminate(self):
+            self.returncode = -15
+        async def wait(self):
+            return self.returncode
+
+    async def run():
+        async def fake_runner(cmd, stdin_data, env):
+            return FakeProc([ansi_warn, connected])
+        p = CheckPointPlugin(
+            "mfg",
+            {"kind": "checkpoint", "gateway": "mfgvpn.melonfashion.ru", "allow": ["api-oms2.melonfashion.ru:443"],
+             "options": {"login_type": "vpn", "tunnel_type": "ssl"}},
+            runner=fake_runner,
+        )
+        await p.start()
+        assert p.state == TunnelState.CONNECTED
+        cfg_text = Path(p._write_snx_rs_config("u", "p")).read_text()
+        assert "tunnel-type=ssl" in cfg_text
+        assert "transport-type=" not in cfg_text
+        await p.stop()
+
+    asyncio.run(run())
+
+
+def test_tunnel_manager_auto_reconnects_degraded_tunnel_and_parses_port_idle_timeout():
+    """TunnelManager.check_once() переподключает DEGRADED-туннель с backoff, а ports.<p>.idle_timeout_s=0 проходит валидацию."""
+    from netgw.audit import Audit
+    from netgw.tunnel_plugins.base import TunnelPlugin, TunnelState
+    from netgw.tunnels import TunnelManager, check_tunnels
+
+    cfg_raw = {
+        "pg": {
+            "kind": "ssh",
+            "host": "153.80.203.94",
+            "port": 22,
+            "user": "harness-fwd",
+            "key_env": "NETGW_TUNNEL_PG_KEY",
+            "allow": ["127.0.0.1:15440"],
+            "ports": {"15441": {"target": "127.0.0.1:15440", "clients": ["harness-mcp"], "idle_timeout_s": 0}},
+        }
+    }
+    norm = check_tunnels(cfg_raw, [443])
+    assert norm["pg"]["ports"][15441]["idle_timeout_s"] == 0.0
+
+    starts = []
+    class FlakyPlugin(TunnelPlugin):
+        kind = "flaky"
+        async def start(self):
+            starts.append("start")
+            self.state = TunnelState.CONNECTED
+        async def stop(self):
+            self.state = TunnelState.STOPPED
+        async def dial(self, host, port, timeout=15.0):
+            raise NotImplementedError
+        async def health(self):
+            return self.state == TunnelState.CONNECTED
+
+    async def run():
+        now = [100.0]
+        mgr = TunnelManager({"tunnels": {}}, Audit(None, "test", "org"), clock=lambda: now[0])
+        pl = FlakyPlugin("pg", {"kind": "flaky", "allow": ["127.0.0.1:15440"]})
+        pl.state = TunnelState.DEGRADED
+        mgr.plugins["pg"] = pl
+        await mgr.check_once()
+        assert starts == ["start"]
+        assert pl.state == TunnelState.CONNECTED
+
+    asyncio.run(run())

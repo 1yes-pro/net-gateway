@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import ipaddress
 import re
 import time
@@ -404,6 +405,14 @@ def check_tunnels(raw: Any, default_ports: list[int], global_plugins_dir: str | 
             pentry: dict[str, Any] = {"target": target, "bind": bind, "clients": clients}
             if port_client:
                 pentry["client"] = port_client
+            if isinstance(pspec, dict) and pspec.get("idle_timeout_s") is not None:
+                try:
+                    ito = float(pspec["idle_timeout_s"])
+                except (TypeError, ValueError):
+                    raise ConfigError(f"tunnels.{name}.ports.{lport}.idle_timeout_s должен быть числом (>= 0)") from None
+                if ito < 0:
+                    raise ConfigError(f"tunnels.{name}.ports.{lport}.idle_timeout_s не может быть отрицательным")
+                pentry["idle_timeout_s"] = ito
             ports_out[lport] = pentry
         t["ports"] = ports_out
 
@@ -453,6 +462,8 @@ class TunnelManager:
         self._forwarders: dict[tuple[str, int], asyncio.AbstractServer] = {}
         self.bound_ports: dict[tuple[str, int], int] = {}
         self._supervisor_task: asyncio.Task[None] | None = None
+        self._retry_backoff: dict[str, float] = {}
+        self._next_retry_at: dict[str, float] = {}
         # сессии клиентов: client -> {"data_class": str, "sources": set[str], "updated_at": float}
         self._sessions: dict[str, dict[str, Any]] = {}
         self._class_rank = {c["id"]: i for i, c in enumerate(cfg.get("classes") or [])}
@@ -872,13 +883,21 @@ class TunnelManager:
                         plugin=plugin.kind if plugin else None,
                         mfa_state=plugin.mfa_state if plugin else "none", peer=peer, listen_port=listen_port,
                         dest=dest, data_class=dc, decision=port_decision, rule=port_rule, **cedar_extra)
-        idle = float(((self.cfg.get("egress") or {}).get("limits") or {}).get("idle_timeout_s", 300))
+        default_idle = float(((self.cfg.get("egress") or {}).get("limits") or {}).get("idle_timeout_s", 300))
+        idle = float(pspec["idle_timeout_s"]) if pspec.get("idle_timeout_s") is not None else default_idle
+        for w in (writer, up_w):
+            try:
+                sock = w.get_extra_info("socket") if w is not None else None
+                if sock is not None:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError:
+                pass
         counts = {"up": 0, "down": 0}
 
         async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, key: str) -> None:
             try:
                 while True:
-                    chunk = await asyncio.wait_for(src.read(65536), idle)
+                    chunk = await (asyncio.wait_for(src.read(65536), idle) if idle > 0 else src.read(65536))
                     if not chunk:
                         break
                     counts[key] += len(chunk)
@@ -944,9 +963,38 @@ class TunnelManager:
                                         error=str(e)[:200])
             if plugin.state == TunnelState.CONNECTED:
                 try:
-                    await plugin.health()
+                    ok = await plugin.health()
+                except Exception:  # noqa: BLE001
+                    ok = False
+                if ok:
+                    self._retry_backoff.pop(name, None)
+                    self._next_retry_at.pop(name, None)
+            if plugin.state in (TunnelState.DEGRADED, TunnelState.ERROR):
+                if mfa is not None and mfa.needs_auth():
+                    continue
+                now = self._clock()
+                if now < self._next_retry_at.get(name, 0.0):
+                    continue
+                if plugin.via_tunnel is not None and plugin.via_tunnel.state != TunnelState.CONNECTED:
+                    continue
+                backoff = self._retry_backoff.get(name, 5.0)
+                try:
+                    await plugin.stop()
                 except Exception:  # noqa: BLE001
                     pass
+                try:
+                    await plugin.start()
+                    if plugin.state == TunnelState.CONNECTED:
+                        self._retry_backoff.pop(name, None)
+                        self._next_retry_at.pop(name, None)
+                    else:
+                        self._next_retry_at[name] = now + backoff
+                        self._retry_backoff[name] = min(backoff * 2.0, 60.0)
+                except Exception as e:  # noqa: BLE001
+                    plugin.state = TunnelState.ERROR
+                    plugin.last_error = str(e)[:2000]
+                    self._next_retry_at[name] = now + backoff
+                    self._retry_backoff[name] = min(backoff * 2.0, 60.0)
 
     async def _supervise(self) -> None:
         while True:

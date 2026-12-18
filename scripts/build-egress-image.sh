@@ -21,7 +21,7 @@ VER=$(python3 -c 'import re; print(re.search(r"__version__ = \"(.+?)\"", open("n
 DEST="${1:-cr.selcloud.ru/ssp-prod/oaf-net/net-gateway-egress:${VER}}"
 BASE="${BASE:-cr.selcloud.ru/ssp-prod/oaf-web/python:3.12.7-slim-bookworm}"
 DEBIAN_MIRROR="${DEBIAN_MIRROR:-http://deb.debian.org/debian}"
-SNX_RS_VER="${SNX_RS_VER:-6.7.2}"
+SNX_RS_VER="${SNX_RS_VER:-6.8.0}"
 SNX_RS_URL="${SNX_RS_URL:-https://github.com/ancwrd1/snx-rs/releases/download/v${SNX_RS_VER}/snx-rs-v${SNX_RS_VER}-linux-x86_64.tar.xz}"
 
 for bin in crane python3 dpkg-deb tar curl; do

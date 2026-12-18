@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -62,6 +63,13 @@ _SNX_ERROR_MARKERS = (
     "io error",
     "os error",
 )
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _clean_log_line(raw: bytes) -> str:
+    return _ANSI_RE.sub("", raw.decode("utf-8", "replace")).strip()
 
 
 def _strip_log_ts(low: str) -> str:
@@ -353,11 +361,14 @@ class CheckPointPlugin(TunnelPlugin):
                 "установите snx-rs / snx или задайте options.socks_addr на sidecar-контейнер"
             )
         real_cmd = [exe, *cmd[1:]]
+        env = dict(os.environ)
+        env["NO_COLOR"] = "1"
         proc = await asyncio.create_subprocess_exec(
             *real_cmd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            env=env,
         )
         if stdin_data and proc.stdin is not None:
             proc.stdin.write(stdin_data)
@@ -385,7 +396,7 @@ class CheckPointPlugin(TunnelPlugin):
                             break
                         if not rem:
                             break
-                        txt = rem.decode("utf-8", "replace").strip()
+                        txt = _clean_log_line(rem)
                         if txt:
                             recent_lines.append(txt)
                 tail = " | ".join(recent_lines[-12:])[:1800]
@@ -395,7 +406,7 @@ class CheckPointPlugin(TunnelPlugin):
                 try:
                     raw = await asyncio.wait_for(stdout.readline(), 0.2)
                     if raw:
-                        txt = raw.decode("utf-8", "replace").strip()
+                        txt = _clean_log_line(raw)
                         if txt:
                             recent_lines.append(txt)
                             if len(recent_lines) > 30:
@@ -411,7 +422,7 @@ class CheckPointPlugin(TunnelPlugin):
                                     break
                                 if not rem:
                                     break
-                                extra = rem.decode("utf-8", "replace").strip()
+                                extra = _clean_log_line(rem)
                                 if extra:
                                     recent_lines.append(extra)
                             full = " | ".join(recent_lines[-10:])[:1800]

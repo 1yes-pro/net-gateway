@@ -156,7 +156,7 @@ async def _socks5_connect_raw(socks_port: int, host: str, port: int, atyp: int =
 
 class TestVersionAndHelpers(unittest.TestCase):
     def test_version_bumped(self) -> None:
-        self.assertEqual(__version__, "1.4.2")
+        self.assertEqual(__version__, "1.4.3")
 
     def test_target_allowed_helper(self) -> None:
         self.assertEqual(target_allowed(["*.mfg.local:5001", "10.10.0.0/16:443"], "api.mfg.local", 5001), "*.mfg.local:5001")
