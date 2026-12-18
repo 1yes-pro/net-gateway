@@ -20,6 +20,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 import signal
 import socket
 import struct
@@ -138,6 +140,59 @@ def missing_secret_envs(tcfg: dict[str, Any]) -> list[str]:
 
 def _socks5_reply(rep: int, bind_port: int = 0) -> bytes:
     return b"\x05" + bytes([rep & 0xFF]) + b"\x00\x01\x00\x00\x00\x00" + struct.pack("!H", bind_port & 0xFFFF)
+
+
+
+
+def _ensure_pod_return_routing() -> None:
+    """Сохранить обратный маршрут для eth0 пода (healthz/SOCKS5) и CoreDNS до VPN-таблиц (например snx-rs table 18000 с 10.0.0.0/8).
+
+    Работает best-effort: при отсутствии `ip` или прав (в локальных юнит-тестах) тихо пропускается.
+    """
+    ip_bin = shutil.which("ip")
+    if not ip_bin or not Path("/proc/sys/net/ipv4/conf/eth0").exists():
+        return
+    try:
+        out = subprocess.run(
+            [ip_bin, "-4", "-o", "addr", "show", "dev", "eth0"],
+            capture_output=True, text=True, timeout=3, check=False,
+        ).stdout
+        pod_ip = ""
+        for line in out.splitlines():
+            parts = line.split()
+            if "inet" in parts:
+                idx = parts.index("inet")
+                if idx + 1 < len(parts):
+                    pod_ip = parts[idx + 1].split("/", 1)[0].strip()
+                    break
+        existing = subprocess.run(
+            [ip_bin, "rule", "show"], capture_output=True, text=True, timeout=3, check=False,
+        ).stdout
+        if pod_ip and f"from {pod_ip} lookup main" not in existing:
+            subprocess.run(
+                [ip_bin, "rule", "add", "priority", "100", "from", f"{pod_ip}/32", "lookup", "main"],
+                capture_output=True, timeout=3, check=False,
+            )
+        resolv = Path("/etc/resolv.conf")
+        if resolv.exists():
+            for line in resolv.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[0] == "nameserver":
+                    ns = parts[1].strip()
+                    if ns and ":" not in ns and f"to {ns} lookup main" not in existing:
+                        subprocess.run(
+                            [ip_bin, "rule", "add", "priority", "100", "to", f"{ns}/32", "lookup", "main"],
+                            capture_output=True, timeout=3, check=False,
+                        )
+        for rp in ("/proc/sys/net/ipv4/conf/all/rp_filter", "/proc/sys/net/ipv4/conf/eth0/rp_filter"):
+            p = Path(rp)
+            if p.exists():
+                try:
+                    p.write_text("2\n", encoding="ascii")
+                except OSError:
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class TunnelSidecar:
@@ -443,6 +498,7 @@ class TunnelSidecar:
 
             if self.plugin.state != TunnelState.CONNECTED:
                 try:
+                    _ensure_pod_return_routing()
                     await self.plugin.start()
                     if self.plugin.state == TunnelState.CONNECTED:
                         backoff = self.backoff_initial_s
